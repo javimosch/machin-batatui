@@ -1,0 +1,446 @@
+// style model: 5 i32 slots [fg,bg,ul,addm,subm], -1 = unset. stored in 20-byte mem blocks.
+// modifiers crossterm bits: BOLD=1 DIM=2 ITALIC=4 UNDERLINED=8 SLOWBLINK=16 RAPIDBLINK=32
+// REVERSED=64 HIDDEN=128 CROSSED_OUT=256
+
+func stalloc(fg, bg, ul, addm, subm) {
+    p := alloc(20)
+    poke_i32(p, 0, fg)
+    poke_i32(p, 4, bg)
+    poke_i32(p, 8, ul)
+    poke_i32(p, 12, addm)
+    poke_i32(p, 16, subm)
+    return p
+}
+
+// patch semantics: other's set fields win; add = (self.add & !other.sub) | other.add
+// sub = (self.sub & !other.add) | other.sub. writes result into out (20 bytes)
+func stpatch(base, other, out) {
+    fg := peek_i32(other, 0)
+    if fg < 0 { fg = peek_i32(base, 0) }
+    bg := peek_i32(other, 4)
+    if bg < 0 { bg = peek_i32(base, 4) }
+    ul := peek_i32(other, 8)
+    if ul < 0 { ul = peek_i32(base, 8) }
+    ba := peek_i32(base, 12)
+    bs := peek_i32(base, 16)
+    oa := peek_i32(other, 12)
+    os := peek_i32(other, 16)
+    addm := (ba & (65535 - os)) | oa
+    subm := (bs & (65535 - oa)) | os
+    poke_i32(out, 0, fg)
+    poke_i32(out, 4, bg)
+    poke_i32(out, 8, ul)
+    poke_i32(out, 12, addm)
+    poke_i32(out, 16, subm)
+}
+
+// apply a style (5 slots) to a cell, faithful to Cell::set_style
+func cellapplystyle(cp, st) {
+    fg := peek_i32(st, 0)
+    if fg >= 0 { poke_u8(cp, 9, fg) }
+    bg := peek_i32(st, 4)
+    if bg >= 0 { poke_u8(cp, 10, bg) }
+    ul := peek_i32(st, 8)
+    if ul >= 0 { poke_u8(cp, 11, ul) }
+    m := peek_u8(cp, 12) + peek_u8(cp, 13) * 256
+    m = (m | peek_i32(st, 12)) & (65535 - peek_i32(st, 16))
+    poke_u8(cp, 12, m % 256)
+    poke_u8(cp, 13, m / 256)
+}
+
+// buf.set_style(rect area, style): apply to all cells in clipped rect
+func bufsetstyle(buf, x, y, w, h, st) {
+    bw := bufw(buf)
+    bh := bufh(buf)
+    x1 := x + w
+    y1 := y + h
+    if x < 0 { x = 0 }
+    if y < 0 { y = 0 }
+    if x1 > bw { x1 = bw }
+    if y1 > bh { y1 = bh }
+    fg := peek_i32(st, 0)
+    bg := peek_i32(st, 4)
+    ul := peek_i32(st, 8)
+    addm := peek_i32(st, 12)
+    submi := 65535 - peek_i32(st, 16)
+    rowlen := (x1 - x) * 24
+    if rowlen <= 0 { return }
+    cp := buf + 16 + (y * bw + x) * 24
+    rows := y1 - y
+    stride := bw * 24
+    while rows > 0 {
+        end := cp + rowlen
+        p := cp
+        nomod := 0
+        if addm == 0 && submi == 65535 { nomod = 1 }
+        while p < end {
+            if fg >= 0 { poke_u8(p, 9, fg) }
+            if bg >= 0 { poke_u8(p, 10, bg) }
+            if ul >= 0 { poke_u8(p, 11, ul) }
+            if nomod == 0 {
+                m := peek_u8(p, 12) + peek_u8(p, 13) * 256
+                m = (m | addm) & submi
+                poke_u8(p, 12, m & 255)
+                poke_u8(p, 13, (m >> 8) & 255)
+            }
+            p = p + 24
+        }
+        cp = cp + stride
+        rows = rows - 1
+    }
+}
+
+// ---- text model ----
+// line in memory: [align i32][style 5xi32 = 20b][nspans i32] then spans.
+// span: [sptr i64][fg bg ul addm subm i32 x5] = 28 bytes. lines built once per scene init.
+// line header = 4 + 20 + 4 = 28 bytes.
+
+func linealloc(nspans) {
+    return alloc(28 + nspans * 28)
+}
+
+func linesethdr(lp, align, fg, bg, ul, addm, subm) {
+    poke_i32(lp, 0, align)
+    poke_i32(lp, 4, fg)
+    poke_i32(lp, 8, bg)
+    poke_i32(lp, 12, ul)
+    poke_i32(lp, 16, addm)
+    poke_i32(lp, 20, subm)
+}
+
+func linesetspan(lp, idx, sptr, fg, bg, ul, addm, subm) {
+    off := 28 + idx * 28
+    poke_i64(lp, off, sptr)
+    poke_i32(lp, off + 8, fg)
+    poke_i32(lp, off + 12, bg)
+    poke_i32(lp, off + 16, ul)
+    poke_i32(lp, off + 20, addm)
+    poke_i32(lp, off + 24, subm)
+}
+
+func linesetn(lp, n) {
+    poke_i32(lp, 24, n)
+}
+
+// width of a memory string in display cells
+func strwidth(sp) {
+    n := mlen(sp)
+    lenout := alloc(1)
+    off := 0
+    w := 0
+    while off < n {
+        cp := utf8dec(sp, off, lenout)
+        cl := peek_u8(lenout, 0)
+        cw := cpwidth(cp)
+        // zero-width joiners attach to previous grapheme (width already counted)
+        if cp == 0xfe0f || cp == 0x200d {
+            cw = 0
+        }
+        w = w + cw
+        off = off + cl
+    }
+    free(lenout)
+    return w
+}
+
+func linewidth(lp) {
+    n := peek_i32(lp, 24)
+    w := 0
+    i := 0
+    while i < n {
+        sp := peek_i64(lp, 28 + i * 28)
+        w = w + strwidth(sp)
+        i = i + 1
+    }
+    return w
+}
+
+// render one span's content into buf at (x,y) within maxw, using the span's own style only.
+// faithful to Span::render: graphemes placed width-aware, clipped at right edge,
+// wide-char continuation cells reset. returns x after last written cell.
+func renderspan(buf, x, y, sp, maxw, fg, bg, ul, addm, subm) {
+    bw := bufw(buf)
+    right := x + maxw
+    if right > bw { right = bw }
+    n := mlen(sp)
+    lenout := alloc(1)
+    off := 0
+    cx := x
+    stop := 0
+    first := 1
+    while off < n && stop == 0 {
+        cp := utf8dec(sp, off, lenout)
+        clen := peek_u8(lenout, 0)
+        glen := clen
+        j := off + clen
+        look := 1
+        while look == 1 {
+            if j < n {
+                cp2 := utf8dec(sp, j, lenout)
+                cl2 := peek_u8(lenout, 0)
+                if cp2 == 0xfe0f || cp2 == 0x200d {
+                    glen = glen + cl2
+                    j = j + cl2
+                } else {
+                    look = 0
+                }
+            } else {
+                look = 0
+            }
+        }
+        w := cpwidth(cp)
+        if w > 0 {
+            nx := cx + w
+            if nx > right {
+                stop = 1
+            } else {
+                cptr := cellptr(buf, cx, y)
+                wl := glen
+                if wl > 8 { wl = 8 }
+                poke_u8(cptr, 0, wl)
+                poke_i64(cptr, 1, 0)
+                k := 0
+                while k < wl {
+                    poke_u8(cptr, 1 + k, peek_u8(sp, 4 + off + k))
+                    k = k + 1
+                }
+                cellstyle(cptr, fg, bg, ul, addm, subm)
+                xx := cx + 1
+                while xx < nx {
+                    cellreset(cellptr(buf, xx, y))
+                    xx = xx + 1
+                }
+                cx = nx
+            }
+        }
+        off = off + glen
+        first = 0
+    }
+    free(lenout)
+    return cx
+}
+
+// render a line faithful to Line::render_with_alignment (parent alignment none).
+// area = (x,y,w); height always 1.
+func renderline(buf, x, y, aw, lp) {
+    bw := bufw(buf)
+    bh := bufh(buf)
+    if y < 0 || y >= bh { return }
+    if x >= bw { return }
+    ax := x
+    if ax < 0 { ax = 0 }
+    aw2 := aw - (ax - x)
+    if ax + aw2 > bw { aw2 = bw - ax }
+    if aw2 <= 0 { return }
+    lw := linewidth(lp)
+    if lw == 0 { return }
+    // set_style over row area with line style
+    bufsetstyle(buf, ax, y, aw2, 1, lp + 4)
+    align := peek_i32(lp, 0)
+    nspans := peek_i32(lp, 24)
+    indent := 0
+    if lw <= aw2 {
+        if align == 1 { indent = (aw2 - lw) / 2 }
+        if align == 2 { indent = aw2 - lw }
+        // render spans in order from ax+indent
+        cx := ax + indent
+        i := 0
+        rem := aw2 - indent
+        while i < nspans {
+            off := 28 + i * 28
+            sp := peek_i64(lp, off)
+            cx2 := renderspan(buf, cx, y, sp, rem,
+                peek_i32(lp, off + 8), peek_i32(lp, off + 12), peek_i32(lp, off + 16),
+                peek_i32(lp, off + 20), peek_i32(lp, off + 24))
+            rem = rem - (cx2 - cx)
+            cx = cx2
+            i = i + 1
+        }
+    } else {
+        // line wider than area: skip leading width per alignment (ratatui spans_after_width)
+        skip := 0
+        if align == 1 { skip = (lw - aw2) / 2 }
+        if align == 2 { skip = lw - aw2 }
+        cx := ax
+        i := 0
+        sk := skip
+        rem := aw2
+        while i < nspans {
+            off := 28 + i * 28
+            sp := peek_i64(lp, off)
+            sw := strwidth(sp)
+            if sk >= sw {
+                sk = sk - sw
+            } else {
+                avail := sw - sk
+                sk = 0
+                // unicode_truncate_start(avail): longest suffix of width <= avail,
+                // grapheme-boundary aligned; first_grapheme_offset = avail - actual.
+                sp2 := sp
+                actual := sw
+                fgo := 0
+                if avail < sw {
+                    // find cut: first grapheme boundary where remaining width <= avail
+                    n2 := mlen(sp)
+                    lenout2 := alloc(1)
+                    pos := 0
+                    accw := 0
+                    cut := 0
+                    cutw := 0
+                    while pos < n2 {
+                        cp9 := utf8dec(sp, pos, lenout2)
+                        cl9 := peek_u8(lenout2, 0)
+                        // include zero-width trailers in the grapheme
+                        gl9 := cl9
+                        j9 := pos + cl9
+                        look9 := 1
+                        while look9 == 1 {
+                            if j9 < n2 {
+                                cpb := utf8dec(sp, j9, lenout2)
+                                clb := peek_u8(lenout2, 0)
+                                if cpb == 0xfe0f || cpb == 0x200d {
+                                    gl9 = gl9 + clb
+                                    j9 = j9 + clb
+                                } else {
+                                    look9 = 0
+                                }
+                            } else {
+                                look9 = 0
+                            }
+                        }
+                        w9 := cpwidth(cp9)
+                        if sw - accw <= avail {
+                            cut = pos
+                            cutw = accw
+                            pos = n2
+                        } else {
+                            accw = accw + w9
+                            pos = pos + gl9
+                            if pos >= n2 {
+                                cut = pos
+                                cutw = accw
+                            }
+                        }
+                    }
+                    actual = sw - cutw
+                    fgo = avail - actual
+                    // build suffix string
+                    slen := n2 - cut
+                    sp2 = alloc(4 + slen + 1)
+                    poke_i32(sp2, 0, slen)
+                    k9 := 0
+                    while k9 < slen {
+                        poke_u8(sp2, 4 + k9, peek_u8(sp, 4 + cut + k9))
+                        k9 = k9 + 1
+                    }
+                    free(lenout2)
+                }
+                cx2 := renderspan(buf, cx + fgo, y, sp2, rem - fgo,
+                    peek_i32(lp, off + 8), peek_i32(lp, off + 12), peek_i32(lp, off + 16),
+                    peek_i32(lp, off + 20), peek_i32(lp, off + 24))
+                rem = rem - (cx2 - cx)
+                cx = cx2
+            }
+            i = i + 1
+        }
+    }
+}
+
+// ---- block widget ----
+// border sets: plain and rounded symbols as memory strings, built lazily.
+// order: vl, ht, vr, hb, tl, tr, bl, br  (vertical_left, horizontal_top, ...)
+
+func borderset(rounded) {
+    p := alloc(8 * 8)
+    if rounded == 1 {
+        poke_i64(p, 0, s2m("│"))
+        poke_i64(p, 8, s2m("─"))
+        poke_i64(p, 16, s2m("│"))
+        poke_i64(p, 24, s2m("─"))
+        poke_i64(p, 32, s2m("╭"))
+        poke_i64(p, 40, s2m("╮"))
+        poke_i64(p, 48, s2m("╰"))
+        poke_i64(p, 56, s2m("╯"))
+    } else {
+        poke_i64(p, 0, s2m("│"))
+        poke_i64(p, 8, s2m("─"))
+        poke_i64(p, 16, s2m("│"))
+        poke_i64(p, 24, s2m("─"))
+        poke_i64(p, 32, s2m("┌"))
+        poke_i64(p, 40, s2m("┐"))
+        poke_i64(p, 48, s2m("└"))
+        poke_i64(p, 56, s2m("┘"))
+    }
+    return p
+}
+
+// write one symbol cell with a style (fg/bg/ul/addm/subm as ints, -1=keep)
+func putsym(buf, x, y, sym, fg, bg, ul, addm, subm) {
+    if x < 0 || y < 0 || x >= bufw(buf) || y >= bufh(buf) { return }
+    cp := cellptr(buf, x, y)
+    sl := mlen(sym)
+    wl := sl
+    if wl > 8 { wl = 8 }
+    poke_u8(cp, 0, wl)
+    poke_i64(cp, 1, 0)
+    k := 0
+    while k < wl {
+        poke_u8(cp, 1 + k, peek_u8(sym, 4 + k))
+        k = k + 1
+    }
+    cellstyle(cp, fg, bg, ul, addm, subm)
+}
+
+// render a bordered block faithful to Block::render for our examples:
+// borders ALL, no padding, one left-aligned top title (plain text memory string or 0),
+// block style st (5-slot ptr), border style bs, title style ts, border type rounded 0/1.
+func renderblock(buf, x, y, w, h, titleline, st, bs, rounded) {
+    // area intersection: scenes always fully inside; guard minimal
+    if w <= 0 || h <= 0 { return }
+    bufsetstyle(buf, x, y, w, h, st)
+    bset := borderset(rounded)
+    bfg := peek_i32(bs, 0)
+    bbg := peek_i32(bs, 4)
+    bul := peek_i32(bs, 8)
+    badd := peek_i32(bs, 12)
+    bsub := peek_i32(bs, 16)
+    right := x + w - 1
+    bottom := y + h - 1
+    // sides with insets (merge strategy irrelevant: large areas, no overlap)
+    vl := peek_i64(bset, 0)
+    ht := peek_i64(bset, 8)
+    vr := peek_i64(bset, 16)
+    hb := peek_i64(bset, 24)
+    tl := peek_i64(bset, 32)
+    tr := peek_i64(bset, 40)
+    bl := peek_i64(bset, 48)
+    br := peek_i64(bset, 56)
+    xx := x + 1
+    while xx < right {
+        putsym(buf, xx, y, ht, bfg, bbg, bul, badd, bsub)
+        putsym(buf, xx, bottom, hb, bfg, bbg, bul, badd, bsub)
+        xx = xx + 1
+    }
+    yy := y + 1
+    while yy < bottom {
+        putsym(buf, x, yy, vl, bfg, bbg, bul, badd, bsub)
+        putsym(buf, right, yy, vr, bfg, bbg, bul, badd, bsub)
+        yy = yy + 1
+    }
+    putsym(buf, x, y, tl, bfg, bbg, bul, badd, bsub)
+    putsym(buf, right, y, tr, bfg, bbg, bul, badd, bsub)
+    putsym(buf, x, bottom, bl, bfg, bbg, bul, badd, bsub)
+    putsym(buf, right, bottom, br, bfg, bbg, bul, badd, bsub)
+    // title: left-aligned top, rendered on border row inset by left/right borders
+    if titleline != 0 {
+        // titles_style applied first over title area, then line rendered
+        // (titles_style is default in our scenes: no-op)
+        renderline(buf, x + 1, y, w - 2, titleline)
+    }
+}
+
+
+// placeholder for widget scenes not yet implemented
+func render_widget_scene(cx, scene, i, w, h, sd) {
+    return
+}

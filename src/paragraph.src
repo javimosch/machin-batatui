@@ -1,0 +1,491 @@
+// ---- styled grapheme pipeline + paragraph widget ----
+// parsed text line: mem block [align i32][ng i32][cap i32] then grapheme slots of 24 bytes
+// in cell layout: [0]symlen [1..8]symbytes [9]fg [10]bg [11]ul [12-13]mod u16le.
+// style fully resolved per grapheme (text.style << line.style << span.style).
+
+// write graphemes of one memory string into dst slots; st = 5-slot style; returns count.
+func gwrite(dst, sp, st) {
+    n := mlen(sp)
+    lenout := alloc(1)
+    off := 0
+    cnt := 0
+    fg := peek_i32(st, 0)
+    bg := peek_i32(st, 4)
+    ul := peek_i32(st, 8)
+    addm := peek_i32(st, 12)
+    subm := peek_i32(st, 16)
+    while off < n {
+        cp := utf8dec(sp, off, lenout)
+        clen := peek_u8(lenout, 0)
+        if cp < 32 || cp == 127 {
+            // control chars: whole grapheme filtered
+            off = off + clen
+        } else {
+            glen := clen
+            j := off + clen
+            look := 1
+            while look == 1 {
+                if j < n {
+                    cp2 := utf8dec(sp, j, lenout)
+                    cl2 := peek_u8(lenout, 0)
+                    if cp2 == 0xfe0f || cp2 == 0x200d {
+                        glen = glen + cl2
+                        j = j + cl2
+                    } else {
+                        look = 0
+                    }
+                } else {
+                    look = 0
+                }
+            }
+            slot := dst + cnt * 24
+            wl := glen
+            if wl > 8 { wl = 8 }
+            poke_u8(slot, 0, wl)
+            poke_u8(slot, 16, cpwidth(cp))
+            poke_i64(slot, 1, 0)
+            k := 0
+            while k < wl {
+                poke_u8(slot, 1 + k, peek_u8(sp, 4 + off + k))
+                k = k + 1
+            }
+            // style: 255 = unset (no change on apply); add/sub kept separate
+            if fg >= 0 { poke_u8(slot, 9, fg) } else { poke_u8(slot, 9, 255) }
+            if bg >= 0 { poke_u8(slot, 10, bg) } else { poke_u8(slot, 10, 255) }
+            if ul >= 0 { poke_u8(slot, 11, ul) } else { poke_u8(slot, 11, 255) }
+            poke_u8(slot, 12, addm % 256)
+            poke_u8(slot, 13, addm / 256)
+            poke_u8(slot, 14, subm % 256)
+            poke_u8(slot, 15, subm / 256)
+            cnt = cnt + 1
+            off = off + glen
+        }
+    }
+    free(lenout)
+    return cnt
+}
+
+// style patching into concrete grapheme style: base is the effective parent style
+// (5 slots, possibly unset fields); span style patches over it. writes to out (5 slots).
+// (same as stpatch but restated for clarity in pipeline use)
+
+// parse a line (linealloc format) into a parsed-line block with given base style chain:
+// effective = textstyle patched by linestyle patched by spanstyle (per span).
+// align: line alignment or -1. returns mem block.
+func parseline(lp, textst) {
+    nspans := peek_i32(lp, 24)
+    // count total bytes upper bound: sum of span byte lengths
+    total := 0
+    i := 0
+    while i < nspans {
+        total = total + mlen(peek_i64(lp, 28 + i * 28))
+        i = i + 1
+    }
+    if total < 1 { total = 1 }
+    blk := alloc(12 + total * 24)
+    poke_i32(blk, 0, peek_i32(lp, 0))
+    // line style patched over text style -> linebase
+    linebase := alloc(20)
+    stpatch(textst, lp + 4, linebase)
+    dst := blk + 12
+    cnt := 0
+    i = 0
+    while i < nspans {
+        off := 28 + i * 28
+        sp := peek_i64(lp, off)
+        // span style patch over linebase
+        eff := alloc(20)
+        stpatch(linebase, lp + off + 8, eff)
+        cnt = cnt + gwrite(dst + cnt * 24, sp, eff)
+        free(eff)
+        i = i + 1
+    }
+    poke_i32(blk, 4, cnt)
+    free(linebase)
+    return blk
+}
+
+func gwidth(slot) {
+    return peek_u8(slot, 16)
+}
+
+func gisws(slot) {
+    // whitespace: all chars whitespace and not nbsp; zwsp counts. simplified: single space-ish chars
+    b0 := peek_u8(slot, 1)
+    if b0 == 32 { return 1 }
+    if b0 == 9 || b0 == 10 || b0 == 13 { return 1 }
+    return 0
+}
+
+// ---- word wrapper state ----
+// mem block layout (offsets in bytes, i32 unless noted):
+// [0] maxwidth [4] trim [8] cur_align [12] nw (wrapped lines count ready)
+// [16] input index [20] ninputs
+// then pointers: [24] wrapped queue mem (ring of up to 64 line ptrs) [28] ...
+// simpler: since paragraph height is small, we process input lines on demand and buffer
+// wrapped output lines in a queue of slots.
+
+func wwnew(maxw, trim) {
+    ww := alloc(256)
+    poke_i32(ww, 0, maxw)
+    poke_i32(ww, 4, trim)
+    poke_i32(ww, 8, 0)
+    // queue storage: arrays of pointers, head/tail
+    poke_i64(ww, 24, alloc(8 * 512))  // wrapped line ptr queue
+    poke_i32(ww, 32, 0)  // qhead
+    poke_i32(ww, 36, 0)  // qtail
+    // current output line info
+    poke_i64(ww, 40, 0)  // cur line ptr (parsed-line-like block without header: raw slots)
+    poke_i32(ww, 48, 0)  // cur line width in cells
+    poke_i32(ww, 52, 0)  // cur grapheme count
+    // pending word/whitespace pools reused across process_input calls:
+    poke_i64(ww, 56, alloc(24 * 4096))  // pending word slots
+    poke_i64(ww, 64, alloc(24 * 4096))  // pending whitespace slots
+    poke_i64(ww, 72, alloc(24 * 8192))  // pending line slots
+    poke_i32(ww, 80, 0)  // word count
+    poke_i32(ww, 84, 0)  // ws count
+    poke_i32(ww, 88, 0)  // pending line count
+    poke_i32(ww, 92, 0)  // pending line width
+    poke_i32(ww, 96, 0)  // word width
+    poke_i32(ww, 100, 0)  // ws width
+    poke_i32(ww, 104, 0)  // non-ws previous
+    poke_i32(ww, 108, 0)  // input exhausted
+    return ww
+}
+
+// copy 24 bytes
+func gcopy(dst, src) {
+    poke_i64(dst, 0, peek_i64(src, 0))
+    poke_i64(dst, 8, peek_i64(src, 8))
+    poke_i64(dst, 16, peek_i64(src, 16))
+}
+
+// process one input parsed-line into wrapped queue. faithful to WordWrapper::process_input.
+func wwprocess(ww, pline) {
+    maxw := peek_i32(ww, 0)
+    trim := peek_i32(ww, 4)
+    ng := peek_i32(pline, 4)
+    src := pline + 12
+    wpool := peek_i64(ww, 56)
+    wspool := peek_i64(ww, 64)
+    lpool := peek_i64(ww, 72)
+    wc := 0
+    wsc := 0
+    lc := 0
+    line_width := 0
+    word_width := 0
+    ws_width := 0
+    nonws_prev := 0
+    gi := 0
+    while gi < ng {
+        slot := src + gi * 24
+        isws := gisws(slot)
+        symw := gwidth(slot)
+        skipem := 0
+        if symw > maxw {
+            skipem = 2
+        }
+        if skipem == 0 {
+            word_found := 0
+            if nonws_prev == 1 && isws == 1 { word_found = 1 }
+            trimmed_overflow := 0
+            if lc == 0 && trim == 1 && word_width + symw > maxw { trimmed_overflow = 1 }
+            ws_overflow := 0
+            if lc == 0 && trim == 1 && ws_width + symw > maxw { ws_overflow = 1 }
+            untrimmed_overflow := 0
+            if lc == 0 && trim == 0 && word_width + ws_width + symw > maxw { untrimmed_overflow = 1 }
+            if word_found == 1 || trimmed_overflow == 1 || ws_overflow == 1 || untrimmed_overflow == 1 {
+                if lc > 0 || trim == 0 {
+                    k := 0
+                    while k < wsc {
+                        gcopy(lpool + (lc + k) * 24, wspool + k * 24)
+                        k = k + 1
+                    }
+                    lc = lc + wsc
+                    line_width = line_width + ws_width
+                    wsc = 0
+                }
+                k := 0
+                while k < wc {
+                    gcopy(lpool + (lc + k) * 24, wpool + k * 24)
+                    k = k + 1
+                }
+                lc = lc + wc
+                line_width = line_width + word_width
+                wc = 0
+                ws_width = 0
+                word_width = 0
+            }
+            line_full := 0
+            if line_width >= maxw { line_full = 1 }
+            pw_overflow := 0
+            if symw > 0 && line_width + ws_width + word_width >= maxw { pw_overflow = 1 }
+            if line_full == 1 || pw_overflow == 1 {
+                remaining := maxw - line_width
+                if remaining < 0 { remaining = 0 }
+                wwpushline(ww, lpool, lc)
+                lc = 0
+                line_width = 0
+                drained := 0
+                look := 1
+                while look == 1 && drained < wsc {
+                    w0 := gwidth(wspool + drained * 24)
+                    if w0 > remaining {
+                        look = 0
+                    } else {
+                        ws_width = ws_width - w0
+                        remaining = remaining - w0
+                        drained = drained + 1
+                    }
+                }
+                k := 0
+                while k < wsc - drained {
+                    gcopy(wspool + k * 24, wspool + (drained + k) * 24)
+                    k = k + 1
+                }
+                wsc = wsc - drained
+                if isws == 1 && wsc == 0 {
+                    skipem = 1
+                }
+            }
+            if skipem == 0 {
+                if isws == 1 {
+                    ws_width = ws_width + symw
+                    gcopy(wspool + wsc * 24, slot)
+                    wsc = wsc + 1
+                } else {
+                    word_width = word_width + symw
+                    gcopy(wpool + wc * 24, slot)
+                    wc = wc + 1
+                }
+                nonws_prev = 0
+                if isws == 0 { nonws_prev = 1 }
+            }
+        }
+        gi = gi + 1
+    }
+    if lc == 0 && wc == 0 && wsc > 0 && trim == 1 {
+        wwpushline(ww, lpool, 0)
+    }
+    if lc > 0 || trim == 0 {
+        k := 0
+        while k < wsc {
+            gcopy(lpool + (lc + k) * 24, wspool + k * 24)
+            k = k + 1
+        }
+        lc = lc + wsc
+    }
+    k := 0
+    while k < wc {
+        gcopy(lpool + (lc + k) * 24, wpool + k * 24)
+        k = k + 1
+    }
+    lc = lc + wc
+    if lc > 0 {
+        wwpushline(ww, lpool, lc)
+    }
+    if peek_i32(ww, 32) == peek_i32(ww, 36) {
+        wwpushline(ww, lpool, 0)
+    }
+}
+
+// push a copy of slots[0..cnt] as a wrapped line into the queue
+func wwpushline(ww, slots, cnt) {
+    q := peek_i64(ww, 24)
+    tail := peek_i32(ww, 36)
+    if cnt < 1 { cnt = 0 }
+    blk := alloc(8 + (cnt + 1) * 24)
+    poke_i32(blk, 0, cnt)
+    k := 0
+    while k < cnt {
+        gcopy(blk + 8 + k * 24, slots + k * 24)
+        k = k + 1
+    }
+    poke_i64(q, tail * 8, blk)
+    poke_i32(ww, 36, tail + 1)
+}
+
+// next wrapped line: returns line ptr or 0. width written at ww+48, align at ww+8.
+// input lines accessed via closure-ish: caller passes parsed input lines array + count at init.
+func wwnext(ww) {
+    maxw := peek_i32(ww, 0)
+    if maxw == 0 { return 0 }
+    look := 1
+    while look == 1 {
+        head := peek_i32(ww, 32)
+        tail := peek_i32(ww, 36)
+        if head < tail {
+            q := peek_i64(ww, 24)
+            blk := peek_i64(q, head * 8)
+            poke_i32(ww, 32, head + 1)
+            cnt := peek_i32(blk, 0)
+            w := 0
+            k := 0
+            while k < cnt {
+                w = w + gwidth(blk + 8 + k * 24)
+                k = k + 1
+            }
+            poke_i32(ww, 48, w)
+            return blk
+        }
+        // pull next input line
+        idx := peek_i32(ww, 16)
+        ninp := peek_i32(ww, 20)
+        if idx >= ninp {
+            return 0
+        }
+        inarr := peek_i64(ww, 112)
+        pline := peek_i64(inarr, idx * 8)
+        poke_i32(ww, 16, idx + 1)
+        al := peek_i32(pline, 0)
+        if al < 0 { al = peek_i32(ww, 120) }  // paragraph default alignment
+        poke_i32(ww, 8, al)
+        wwprocess(ww, pline)
+    }
+    return 0
+}
+
+
+// apply grapheme slot style to a cell, faithful to Cell::set_style with unset=255
+func gapplystyle(cp, slot) {
+    fg := peek_u8(slot, 9)
+    if fg != 255 { poke_u8(cp, 9, fg) }
+    bg := peek_u8(slot, 10)
+    if bg != 255 { poke_u8(cp, 10, bg) }
+    ul := peek_u8(slot, 11)
+    if ul != 255 { poke_u8(cp, 11, ul) }
+    addm := peek_u8(slot, 12) + peek_u8(slot, 13) * 256
+    subm := peek_u8(slot, 14) + peek_u8(slot, 15) * 256
+    m := peek_u8(cp, 12) + peek_u8(cp, 13) * 256
+    m = (m | addm) & (65535 - subm)
+    poke_u8(cp, 12, m % 256)
+    poke_u8(cp, 13, m / 256)
+}
+
+// write grapheme slot into cell at cp: symbol copy + style apply
+func gwritecell(cp, slot) {
+    poke_i64(cp, 0, peek_i64(slot, 0))
+    gapplystyle(cp, slot)
+}
+
+// render wrapped line slots into buf faithful to paragraph render_line
+func renderwrapped(buf, area_x, area_y, area_w, blk, align) {
+    cnt := peek_i32(blk, 0)
+    width := 0
+    k := 0
+    while k < cnt {
+        width = width + gwidth(blk + 8 + k * 24)
+        k = k + 1
+    }
+    x := 0
+    if align == 1 {
+        x = area_w / 2 - width / 2
+        if x < 0 { x = 0 }
+    }
+    if align == 2 {
+        x = area_w - width
+        if x < 0 { x = 0 }
+    }
+    k = 0
+    while k < cnt {
+        slot := blk + 8 + k * 24
+        w := gwidth(slot)
+        if w > 0 {
+            cp := cellptr(buf, area_x + x, area_y)
+            gwritecell(cp, slot)
+            xx := 1
+            while xx < w {
+                cellreset(cellptr(buf, area_x + x + xx, area_y))
+                xx = xx + 1
+            }
+            x = x + w
+        }
+        k = k + 1
+    }
+}
+
+// ---- line truncator (no wrap): yields each input line truncated to maxwidth ----
+// stateless per frame: iterate inputs directly.
+// render a full paragraph area using composer type: 0=truncator,1=wordwrap.
+// inputs: array of parsed line ptrs; ninp count; defalign = paragraph alignment;
+// parst: paragraph style (5 slots) applied over the whole area first.
+func renderparagraph(buf, x, y, w, h, inputs, ninp, defalign, parst, wraptrim) {
+    bufsetstyle(buf, x, y, w, h, parst)
+    if wraptrim >= 0 {
+        ww := wwnew(w, wraptrim)
+        poke_i64(ww, 112, inputs)
+        poke_i32(ww, 20, ninp)
+        poke_i32(ww, 120, defalign)
+        yy := 0
+        look := 1
+        while look == 1 && yy < h {
+            blk := wwnext(ww)
+            if blk == 0 {
+                look = 0
+            } else {
+                renderwrapped(buf, x, y + yy, w, blk, peek_i32(ww, 8))
+                yy = yy + 1
+            }
+        }
+    } else {
+        // truncator: each input line truncated to width, alignment per line or default
+        yy := 0
+        idx := 0
+        while idx < ninp && yy < h {
+            pline := peek_i64(inputs, idx * 8)
+            idx = idx + 1
+            ng := peek_i32(pline, 4)
+            src := pline + 12
+            // build truncated copy in scratch
+            cnt := 0
+            lw := 0
+            stop := 0
+            while cnt < ng && stop == 0 {
+                gw := gwidth(src + cnt * 24)
+                if gw > w {
+                    stop = 1
+                } else {
+                    if lw + gw > w {
+                        stop = 1
+                    } else {
+                        lw = lw + gw
+                        cnt = cnt + 1
+                    }
+                }
+            }
+            al := peek_i32(pline, 0)
+            if al < 0 { al = defalign }
+            // render directly: slots are contiguous already
+            blk := alloc(8)
+            poke_i32(blk, 0, cnt)
+            // renderwrapped expects slots at blk+8; pass pline slots manually:
+            x2 := 0
+            if al == 1 {
+                x2 = w / 2 - lw / 2
+                if x2 < 0 { x2 = 0 }
+            }
+            if al == 2 {
+                x2 = w - lw
+                if x2 < 0 { x2 = 0 }
+            }
+            k := 0
+            while k < cnt {
+                slot := src + k * 24
+                gw := gwidth(slot)
+                if gw > 0 {
+                    cp := cellptr(buf, x + x2, y + yy)
+                    gwritecell(cp, slot)
+                    xx := 1
+                    while xx < gw {
+                        cellreset(cellptr(buf, x + x2 + xx, y + yy))
+                        xx = xx + 1
+                    }
+                    x2 = x2 + gw
+                }
+                k = k + 1
+            }
+            free(blk)
+            yy = yy + 1
+        }
+    }
+}

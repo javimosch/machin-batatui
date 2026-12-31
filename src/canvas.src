@@ -1,0 +1,380 @@
+// ---- canvas infrastructure: braille pattern grid, painter, shapes ----
+// faithful port of ratatui canvas.rs / line.rs / points.rs semantics (MIT ratatui).
+
+// grid mem: [0]cw i32 [4]ch i32, then cw*ch pattern bytes, then cw*ch color bytes
+func bvnew(cw, ch) {
+    g := alloc(8 + cw * ch * 2)
+    poke_i32(g, 0, cw)
+    poke_i32(g, 4, ch)
+    return g
+}
+func bvcw(g) { return peek_i32(g, 0) }
+func bvch(g) { return peek_i32(g, 4) }
+
+func bvreset(g) {
+    n := bvcw(g) * bvch(g) * 2
+    i := 0
+    while i < n {
+        poke_u8(g, 8 + i, 0)
+        i = i + 1
+    }
+}
+
+func bvpaint(g, x, y, color) {
+    cw := bvcw(g)
+    ch := bvch(g)
+    cx := x / 2
+    cy := y / 4
+    if cx < 0 || cx >= cw { return }
+    if cy < 0 || cy >= ch { return }
+    idx := cy * cw + cx
+    bit := (x - cx * 2) + 2 * (y - cy * 4)
+    cur := peek_u8(g, 8 + idx)
+    poke_u8(g, 8 + idx, cur | (1 << bit))
+    poke_u8(g, 8 + cw * ch + idx, color + 1)
+}
+
+// painter: [0]resx f64 [8]resy f64 [16]xb0 [24]xb1 [32]yb0 [40]yb1 (f64)
+func pnnew(resx, resy, xb0, xb1, yb0, yb1) {
+    p := alloc(48)
+    poke_f64(p, 0, resx)
+    poke_f64(p, 8, resy)
+    poke_f64(p, 16, xb0)
+    poke_f64(p, 24, xb1)
+    poke_f64(p, 32, yb0)
+    poke_f64(p, 40, yb1)
+    return p
+}
+
+func fround(x) {
+    if x >= 0.0 {
+        return float(int(x + 0.5))
+    }
+    return 0.0 - float(int(0.0 - x + 0.5))
+}
+
+// returns 1 and writes ix,iy into out (8 bytes) if point valid; else 0
+func pngetpoint(pn, x, y, out) {
+    left := peek_f64(pn, 16)
+    right := peek_f64(pn, 24)
+    bottom := peek_f64(pn, 32)
+    top := peek_f64(pn, 40)
+    if x < left || x > right || y < bottom || y > top { return 0 }
+    width := right - left
+    height := top - bottom
+    if width <= 0.0 || height <= 0.0 { return 0 }
+    rx := peek_f64(pn, 0)
+    ry := peek_f64(pn, 8)
+    ix := int(fround((x - left) * (rx - 1.0) / width))
+    iy := int(fround((top - y) * (ry - 1.0) / height))
+    poke_i32(out, 0, ix)
+    poke_i32(out, 4, iy)
+    return 1
+}
+
+// ---- bresenham exact port ----
+func bres_low(g, x1, y1, x2, y2, color) {
+    dx := x2 - x1
+    dy := y2 - y1
+    if dy < 0 { dy = 0 - dy }
+    d := 2 * dy - dx
+    y := y1
+    x := x1
+    while x <= x2 {
+        bvpaint(g, x, y, color)
+        if d > 0 {
+            if y1 > y2 {
+                y = y - 1
+                if y < 0 { y = 0 }
+            } else {
+                y = y + 1
+            }
+            d = d - 2 * dx
+        }
+        d = d + 2 * dy
+        x = x + 1
+    }
+}
+
+func bres_high(g, x1, y1, x2, y2, color) {
+    dx := x2 - x1
+    if dx < 0 { dx = 0 - dx }
+    dy := y2 - y1
+    d := 2 * dx - dy
+    x := x1
+    y := y1
+    while y <= y2 {
+        bvpaint(g, x, y, color)
+        if d > 0 {
+            if x1 > x2 {
+                x = x - 1
+                if x < 0 { x = 0 }
+            } else {
+                x = x + 1
+            }
+            d = d - 2 * dy
+        }
+        d = d + 2 * dx
+        y = y + 1
+    }
+}
+
+func iabs(v) {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+// for_each_line_point: invoke paint per point. when fill<0: plain line; fill>=0: vertical fill to yfill
+func linepoints(g, x1, y1, x2, y2, color, yfill) {
+    dx := iabs(x2 - x1)
+    dy := iabs(y2 - y1)
+    if dx == 0 {
+        ya := y1
+        yb := y2
+        if ya > yb { t := ya; ya = yb; yb = t }
+        y := ya
+        while y <= yb {
+            paintfill(g, x1, y, color, yfill)
+            y = y + 1
+        }
+        return
+    }
+    if dy == 0 {
+        xa := x1
+        xb := x2
+        if xa > xb { t := xa; xa = xb; xb = t }
+        x := xa
+        while x <= xb {
+            paintfill(g, x, y1, color, yfill)
+            x = x + 1
+        }
+        return
+    }
+    if dy < dx {
+        if x1 > x2 {
+            bres_lowf(g, x2, y2, x1, y1, color, yfill)
+        } else {
+            bres_lowf(g, x1, y1, x2, y2, color, yfill)
+        }
+        return
+    }
+    if y1 > y2 {
+        bres_highf(g, x2, y2, x1, y1, color, yfill)
+    } else {
+        bres_highf(g, x1, y1, x2, y2, color, yfill)
+    }
+}
+
+func paintfill(g, x, y, color, yfill) {
+    if yfill < 0 {
+        bvpaint(g, x, y, color)
+        return
+    }
+    ya := y
+    yb := yfill
+    if ya > yb { t := ya; ya = yb; yb = t }
+    yy := ya
+    while yy <= yb {
+        bvpaint(g, x, yy, color)
+        yy = yy + 1
+    }
+}
+
+func bres_lowf(g, x1, y1, x2, y2, color, yfill) {
+    dx := x2 - x1
+    dy := y2 - y1
+    if dy < 0 { dy = 0 - dy }
+    d := 2 * dy - dx
+    y := y1
+    x := x1
+    while x <= x2 {
+        paintfill(g, x, y, color, yfill)
+        if d > 0 {
+            if y1 > y2 {
+                y = y - 1
+                if y < 0 { y = 0 }
+            } else {
+                y = y + 1
+            }
+            d = d - 2 * dx
+        }
+        d = d + 2 * dy
+        x = x + 1
+    }
+}
+
+func bres_highf(g, x1, y1, x2, y2, color, yfill) {
+    dx := x2 - x1
+    if dx < 0 { dx = 0 - dx }
+    dy := y2 - y1
+    d := 2 * dx - dy
+    x := x1
+    y := y1
+    while y <= y2 {
+        paintfill(g, x, y, color, yfill)
+        if d > 0 {
+            if x1 > x2 {
+                x = x - 1
+                if x < 0 { x = 0 }
+            } else {
+                x = x + 1
+            }
+            d = d - 2 * dy
+        }
+        d = d + 2 * dx
+        y = y + 1
+    }
+}
+
+// ---- cohen-sutherland clipping exact port ----
+// regions: LEFT 1 RIGHT 2 BOTTOM 4 TOP 8
+func csregion(x, y, xmin, xmax, ymin, ymax) {
+    r := 0
+    if x < xmin {
+        r = r | 1
+    } else {
+        if x > xmax { r = r | 2 }
+    }
+    if y < ymin {
+        r = r | 4
+    } else {
+        if y > ymax { r = r | 8 }
+    }
+    return r
+}
+
+// clip segment to window; returns 1 and writes clipped coords to out (4 f64), or 0
+func csclip(x1, y1, x2, y2, xmin, xmax, ymin, ymax, out) {
+    r1 := csregion(x1, y1, xmin, xmax, ymin, ymax)
+    r2 := csregion(x2, y2, xmin, xmax, ymin, ymax)
+    lp1x := x1
+    lp1y := y1
+    lp2x := x2
+    lp2y := y2
+    done := 0
+    result := 0
+    iter := 0
+    while done == 0 {
+        if (r1 & r2) != 0 {
+            done = 1
+            result = 0
+        } else {
+            if r1 != 0 {
+                // calculate intersection for p1
+                dx := lp2x - lp1x
+                dy := lp2y - lp1y
+                if (r1 & 1) != 0 {
+                    ny := lp1y + (xmin - lp1x) * dy / dx
+                    lp1y = ny
+                    lp1x = xmin
+                } else {
+                    if (r1 & 2) != 0 {
+                        ny := lp1y + (xmax - lp1x) * dy / dx
+                        lp1y = ny
+                        lp1x = xmax
+                    } else {
+                        if (r1 & 4) != 0 {
+                            nx := lp1x + (ymin - lp1y) * dx / dy
+                            lp1x = nx
+                            lp1y = ymin
+                        } else {
+                            nx := lp1x + (ymax - lp1y) * dx / dy
+                            lp1x = nx
+                            lp1y = ymax
+                        }
+                    }
+                }
+                r1 = csregion(lp1x, lp1y, xmin, xmax, ymin, ymax)
+            } else {
+                if r2 != 0 {
+                    dx := lp1x - lp2x
+                    dy := lp1y - lp2y
+                    if (r2 & 1) != 0 {
+                        ny := lp2y + (xmin - lp2x) * dy / dx
+                        lp2y = ny
+                        lp2x = xmin
+                    } else {
+                        if (r2 & 2) != 0 {
+                            ny := lp2y + (xmax - lp2x) * dy / dx
+                            lp2y = ny
+                            lp2x = xmax
+                        } else {
+                            if (r2 & 4) != 0 {
+                                nx := lp2x + (ymin - lp2y) * dx / dy
+                                lp2x = nx
+                                lp2y = ymin
+                            } else {
+                                nx := lp2x + (ymax - lp2y) * dx / dy
+                                lp2x = nx
+                                lp2y = ymax
+                            }
+                        }
+                    }
+                    r2 = csregion(lp2x, lp2y, xmin, xmax, ymin, ymax)
+                } else {
+                    done = 1
+                    result = 1
+                }
+            }
+        }
+        iter = iter + 1
+        if iter > 100 { done = 1 }
+    }
+    if result == 1 {
+        poke_f64(out, 0, lp1x)
+        poke_f64(out, 8, lp1y)
+        poke_f64(out, 16, lp2x)
+        poke_f64(out, 24, lp2y)
+    }
+    return result
+}
+
+// ---- braille compositing: write layer grid into buffer ----
+// unicode bit remap: ratatui bit index b=(x%2)+2*(y%4) -> unicode braille bit
+func brailleubit(b) {
+    x := b % 2
+    y := b / 2
+    if x == 0 {
+        if y == 3 { return 6 }
+        return y
+    }
+    if y == 3 { return 7 }
+    return 3 + y
+}
+
+func bvcomposite(g, buf, ax, ay) {
+    cw := bvcw(g)
+    ch := bvch(g)
+    bw := bufw(buf)
+    bh := bufh(buf)
+    n := cw * ch
+    i := 0
+    while i < n {
+        pat := peek_u8(g, 8 + i)
+        if pat != 0 {
+            col := peek_u8(g, 8 + n + i) - 1
+            cx := ax + (i % cw)
+            cy := ay + (i / cw)
+            if cx >= 0 && cx < bw && cy >= 0 && cy < bh {
+                cp := cellptr(buf, cx, cy)
+                // unicode braille cp = 0x2800 + remapped bits
+                u := 0
+                b := 0
+                while b < 8 {
+                    if (pat & (1 << b)) != 0 {
+                        u = u | (1 << brailleubit(b))
+                    }
+                    b = b + 1
+                }
+                cpv := 0x2800 + u
+                poke_u8(cp, 0, 3)
+                poke_i64(cp, 1, 0)
+                poke_u8(cp, 1, 226)
+                poke_u8(cp, 2, 128 + ((cpv / 64) % 64))
+                poke_u8(cp, 3, 128 + (cpv % 64))
+                poke_u8(cp, 9, col)
+            }
+        }
+        i = i + 1
+    }
+}

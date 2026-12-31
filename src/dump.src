@@ -1,0 +1,77 @@
+// dump frame buffer exactly like bench main.rs: per cell "symbol\tfg\tbg\tbits\tul\n"
+// output assembled in a scratch memory buffer, written in one write_bytes per frame.
+
+func colname(c) {
+    if c == 0 { return "Reset" }
+    if c == 1 { return "Black" }
+    if c == 2 { return "Red" }
+    if c == 3 { return "Green" }
+    if c == 4 { return "Yellow" }
+    if c == 5 { return "Blue" }
+    if c == 6 { return "Magenta" }
+    if c == 7 { return "Cyan" }
+    if c == 8 { return "Gray" }
+    if c == 9 { return "DarkGray" }
+    if c == 10 { return "LightRed" }
+    if c == 11 { return "LightGreen" }
+    if c == 12 { return "LightYellow" }
+    if c == 13 { return "LightBlue" }
+    if c == 14 { return "LightMagenta" }
+    if c == 15 { return "LightCyan" }
+    if c == 16 { return "White" }
+    return "Reset"
+}
+
+// append string bytes into mem at pos, return new pos
+func puts(out, pos, s) {
+    n := len(s)
+    i := 0
+    b := bytes(s)
+    while i < n {
+        poke_u8(out, pos + i, byte_at(b, i))
+        i = i + 1
+    }
+    return pos + n
+}
+
+func putnum(out, pos, v) {
+    return puts(out, pos, str(v))
+}
+
+func dumpbuf(buf, out) {
+    w := bufw(buf)
+    h := bufh(buf)
+    pos := 0
+    y := 0
+    while y < h {
+        x := 0
+        while x < w {
+            cp := cellptr(buf, x, y)
+            sl := peek_u8(cp, 0)
+            k := 0
+            while k < sl {
+                poke_u8(out, pos, peek_u8(cp, 1 + k))
+                pos = pos + 1
+                k = k + 1
+            }
+            poke_u8(out, pos, 9)
+            pos = pos + 1
+            pos = puts(out, pos, colname(peek_u8(cp, 9)))
+            poke_u8(out, pos, 9)
+            pos = pos + 1
+            pos = puts(out, pos, colname(peek_u8(cp, 10)))
+            poke_u8(out, pos, 9)
+            pos = pos + 1
+            pos = putnum(out, pos, peek_u8(cp, 12) + peek_u8(cp, 13) * 256)
+            poke_u8(out, pos, 9)
+            pos = pos + 1
+            pos = puts(out, pos, colname(peek_u8(cp, 11)))
+            poke_u8(out, pos, 10)
+            pos = pos + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    flush()
+    write_bytes(1, ptr_bytes(out, pos))
+}

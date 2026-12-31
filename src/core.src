@@ -1,0 +1,282 @@
+// strings copied to memory once at init: [0..3]len i32le, bytes at +4
+func s2m(s) {
+    n := len(s)
+    p := alloc(4 + n + 1)
+    poke_i32(p, 0, n)
+    i := 0
+    while i < n {
+        poke_u8(p, 4 + i, byteat(s, i))
+        i = i + 1
+    }
+    return p
+}
+
+func byteat(s, i) {
+    return byte_at(bytes(s), i)
+}
+
+func mlen(p) { return peek_i32(p, 0) }
+
+// decode utf8 at byte offset, return codepoint; length written via out pointer (1 byte mem)
+func utf8dec(p, off, lenout) {
+    b0 := peek_u8(p, 4 + off)
+    if b0 < 128 {
+        poke_u8(lenout, 0, 1)
+        return b0
+    }
+    if b0 < 224 {
+        poke_u8(lenout, 0, 2)
+        return (b0 - 192) * 64 + (peek_u8(p, 4 + off + 1) - 128)
+    }
+    if b0 < 240 {
+        poke_u8(lenout, 0, 3)
+        return (b0 - 224) * 4096 + (peek_u8(p, 4 + off + 1) - 128) * 64 + (peek_u8(p, 4 + off + 2) - 128)
+    }
+    poke_u8(lenout, 0, 4)
+    return (b0 - 240) * 262144 + (peek_u8(p, 4 + off + 1) - 128) * 4096 + (peek_u8(p, 4 + off + 2) - 128) * 64 + (peek_u8(p, 4 + off + 3) - 128)
+}
+
+// unicode display width of a codepoint (subset of unicode-width exact for our content)
+func cpwidth(cp) {
+    if cp == 0 { return 0 }
+    if cp < 32 { return 0 }
+    if cp < 127 { return 1 }
+    if cp == 127 { return 0 }
+    if cp < 0x300 { return 1 }
+    // combining marks
+    if cp <= 0x36f { if cp >= 0x300 { return 0 } }
+    if cp == 0xfe0f { return 0 }
+    if cp == 0x200d { return 0 }
+    // wide ranges (unicode-width crate semantics, simplified)
+    if cp >= 0x1100 && cp <= 0x115f { return 2 }
+    if cp >= 0x2e80 && cp <= 0x303e { return 2 }
+    if cp >= 0x3041 && cp <= 0x33ff { return 2 }
+    if cp >= 0x3400 && cp <= 0x4dbf { return 2 }
+    if cp >= 0x4e00 && cp <= 0x9fff { return 2 }
+    if cp >= 0xa000 && cp <= 0xa4cf { return 2 }
+    if cp >= 0xac00 && cp <= 0xd7a3 { return 2 }
+    if cp >= 0xf900 && cp <= 0xfaff { return 2 }
+    if cp >= 0xfe30 && cp <= 0xfe4f { return 2 }
+    if cp >= 0xff00 && cp <= 0xff60 { return 2 }
+    if cp >= 0xffe0 && cp <= 0xffe6 { return 2 }
+    if cp >= 0x1f300 && cp <= 0x1f64f { return 2 }
+    if cp >= 0x1f900 && cp <= 0x1f9ff { return 2 }
+    if cp >= 0x20000 && cp <= 0x2fffd { return 2 }
+    if cp >= 0x30000 && cp <= 0x3fffd { return 2 }
+    return 1
+}
+// cell + buffer model, faithful to ratatui-core semantics.
+// cell = 24 bytes: [0]sym len, [1..8]sym utf8, [9]fg, [10]bg, [11]ul, [12..13]mod u16le,
+// [14]skip, [15]spare, [16..23]spare
+// buffer: [0..15] x,y,w,h i32le then cells w*h*24
+
+// colors (u8 tag; indexed/rgb unused by examples)
+// 0 Reset,1 Black,2 Red,3 Green,4 Yellow,5 Blue,6 Magenta,7 Cyan,8 Gray,9 DarkGray,
+// 10 LightRed,11 LightGreen,12 LightYellow,13 LightBlue,14 LightMagenta,15 LightCyan,16 White
+
+func cellsize() { return 24 }
+
+func bufalloc(x, y, w, h) {
+    b := alloc(16 + w * h * 24)
+    poke_i32(b, 0, x)
+    poke_i32(b, 4, y)
+    poke_i32(b, 8, w)
+    poke_i32(b, 12, h)
+    bufreset(b)
+    return b
+}
+
+func bufw(b) { return peek_i32(b, 8) }
+func bufh(b) { return peek_i32(b, 12) }
+
+func cellptr(b, x, y) {
+    return b + 16 + (y * bufw(b) + x) * 24
+}
+
+func cellreset(cp) {
+    // default cell: single space, all reset, mod 0
+    poke_i64(cp, 0, 0)
+    poke_i64(cp, 8, 0)
+    poke_i64(cp, 16, 0)
+    poke_u8(cp, 0, 1)
+    poke_u8(cp, 1, 32)
+}
+
+func bufreset(b) {
+    n := bufw(b) * bufh(b)
+    i := 0
+    cp := b + 16
+    while i < n {
+        poke_i64(cp, 0, 0x20 << 8 | 1)  // len=1 sym=' ' in one shot, rest zeroed below
+        poke_i64(cp, 8, 0)
+        poke_i64(cp, 16, 0)
+        cp = cp + 24
+        i = i + 1
+    }
+}
+
+// write a symbol (bytes at sp, length sl 1..8) into cell, then style
+func cellsetsym(cp, sp, sl) {
+    poke_u8(cp, 0, sl)
+    poke_i64(cp, 1, 0)
+    i := 0
+    while i < sl {
+        poke_u8(cp, 1 + i, peek_u8(sp, i))
+        i = i + 1
+    }
+}
+
+// style application: fg/bg/ul = -1 means no change; addm bitmask or'd; subm cleared
+func cellstyle(cp, fg, bg, ul, addm, subm) {
+    if fg >= 0 { poke_u8(cp, 9, fg) }
+    if bg >= 0 { poke_u8(cp, 10, bg) }
+    if ul >= 0 { poke_u8(cp, 11, ul) }
+    m := peek_u8(cp, 12) + peek_u8(cp, 13) * 256
+    m = (m | addm) & (65535 - subm)
+    poke_u8(cp, 12, m % 256)
+    poke_u8(cp, 13, m / 256)
+}
+
+// cell equality for diffing (compare 24 bytes as 3 i64)
+func celleq(c1, c2) {
+    if peek_i64(c1, 0) != peek_i64(c2, 0) { return 0 }
+    if peek_i64(c1, 8) != peek_i64(c2, 8) { return 0 }
+    if peek_i64(c1, 16) != peek_i64(c2, 16) { return 0 }
+    return 1
+}
+// rendering primitives: set_stringn faithful to ratatui buffer.rs.
+// strings are memory strings [len i32][bytes]; style: fg/bg/ul(-1=keep) addm subm.
+// grapheme iteration simplified: 1 scalar = 1 grapheme, zero-width joiners (VS16/ZWJ)
+// attach to the preceding grapheme.
+
+func setstringn(buf, x, y, sp, maxwidth, fg, bg, ul, addm, subm) {
+    bw := bufw(buf)
+    remaining := bw - x
+    if remaining > maxwidth { remaining = maxwidth }
+    n := mlen(sp)
+    lenout := alloc(1)
+    off := 0
+    cx := x
+    stop := 0
+    while off < n && stop == 0 {
+        cp := utf8dec(sp, off, lenout)
+        clen := peek_u8(lenout, 0)
+        if cp < 32 || cp == 127 {
+            // control char: grapheme filtered entirely
+            off = off + clen
+        } else {
+            // gather trailing zero-width joiners into this grapheme
+            glen := clen
+            j := off + clen
+            look := 1
+            while look == 1 {
+                if j < n {
+                    cp2 := utf8dec(sp, j, lenout)
+                    cl2 := peek_u8(lenout, 0)
+                    if cp2 == 0xfe0f || cp2 == 0x200d {
+                        glen = glen + cl2
+                        j = j + cl2
+                    } else {
+                        look = 0
+                    }
+                } else {
+                    look = 0
+                }
+            }
+            w := cpwidth(cp)
+            if w > 0 {
+                if w <= remaining {
+                    cptr := cellptr(buf, cx, y)
+                    wl := glen
+                    if wl > 8 { wl = 8 }
+                    poke_u8(cptr, 0, wl)
+                    poke_i64(cptr, 1, 0)
+                    k := 0
+                    while k < wl {
+                        poke_u8(cptr, 1 + k, peek_u8(sp, 4 + off + k))
+                        k = k + 1
+                    }
+                    cellstyle(cptr, fg, bg, ul, addm, subm)
+                    nx := cx + w
+                    xx := cx + 1
+                    while xx < nx {
+                        cellreset(cellptr(buf, xx, y))
+                        xx = xx + 1
+                    }
+                    cx = nx
+                    remaining = remaining - w
+                    off = off + glen
+                } else {
+                    stop = 1
+                }
+            } else {
+                off = off + glen
+            }
+        }
+    }
+    return cx
+}
+
+// write a plain ascii/utf8 c string already in memory without width cap concerns inside width maxwidth
+// terminal: two buffers, diff, flush into backend screen buffer. faithful work-equivalent
+// of ratatui terminal.draw for TestBackend.
+
+// global frame state passed around as cx:
+// [0] buf0 ptr, [8] buf1 ptr, [16] screen ptr, [24] current (0/1), [32] frame count, [40] w, [48] h
+
+func terminit(w, h) {
+    cx := alloc(128)
+    // layout cache slab allocated here (outside per-frame arenas):
+    // [0..4096) hash table (128 slots x 16 bytes x2), then bump storage for vals
+    slab := alloc(65536)
+    poke_i64(cx, 56, slab)
+    poke_i64(cx, 64, slab + 4096)
+    poke_i64(cx, 0, bufalloc(0, 0, w, h))
+    poke_i64(cx, 8, bufalloc(0, 0, w, h))
+    poke_i64(cx, 16, bufalloc(0, 0, w, h))
+    poke_i64(cx, 24, 0)
+    poke_i64(cx, 32, 0)
+    poke_i64(cx, 40, w)
+    poke_i64(cx, 48, h)
+    return cx
+}
+
+func curbuf(cx) {
+    if peek_i64(cx, 24) == 0 { return peek_i64(cx, 0) }
+    return peek_i64(cx, 8)
+}
+
+func prevbuf(cx) {
+    if peek_i64(cx, 24) == 0 { return peek_i64(cx, 8) }
+    return peek_i64(cx, 0)
+}
+
+// diff current vs prev, apply updates into screen; then swap (reset prev, flip)
+// faithful to ratatui: scan index-order, skip continuation cells of wide glyphs,
+// compare full cells, write differing ones to screen.
+func flushdiff(cx) {
+    cur := curbuf(cx)
+    prev := prevbuf(cx)
+    scr := peek_i64(cx, 16)
+    w := bufw(cur)
+    n := w * bufh(cur)
+    c1 := cur + 16
+    c2 := prev + 16
+    s1 := scr + 16
+    end := c1 + n * 24
+    while c1 < end {
+        // continuation cells (after wide glyph) hold reset cells in both; equality covers it
+        if celleq(c1, c2) == 0 {
+            poke_i64(s1, 0, peek_i64(c1, 0))
+            poke_i64(s1, 8, peek_i64(c1, 8))
+            poke_i64(s1, 16, peek_i64(c1, 16))
+        }
+        c1 = c1 + 24
+        c2 = c2 + 24
+        s1 = s1 + 24
+    }
+    // swap: reset previous, flip current
+    bufreset(prev)
+    poke_i64(cx, 24, 1 - peek_i64(cx, 24))
+    poke_i64(cx, 32, peek_i64(cx, 32) + 1)
+}

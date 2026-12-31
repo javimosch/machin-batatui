@@ -1,0 +1,291 @@
+// ---- ratatui layout driver over the cassowary simplex (exact constraint construction) ----
+// constraint types: 1=Length 2=Max 3=Percentage 4=Fill 5=Min 6=Ratio
+// strengths: REQUIRED 1001001000, SPACER_SIZE_EQ = REQUIRED/10, LENGTH STRONG*10=1e7,
+// PERCENTAGE STRONG=1e6, MAX_LE/MIN_GE STRONG*100=1e8, MAX_EQ/MIN_EQ MEDIUM*10=1e4,
+// FILL_GROW MEDIUM=1000, GROW MEDIUM/10=100, empty = REQUIRED-WEAK.
+
+// helper: build one constraint in scratch and add it.
+// terms passed as parallel arrays vidx[] ints and cf[] f64 in scratch memory.
+// we use small static scratch buffers since max terms per constraint is small.
+
+func lterms() { return alloc(8 * 16 + 8 * 16) }
+
+func roundhalf(x) {
+    if x >= 0.0 {
+        return int(x + 0.5)
+    }
+    return 0 - int(0.0 - x + 0.5)
+}
+
+func dround(v) {
+    u := float(roundhalf(v))
+    return roundhalf(u / 100.0)
+}
+
+// solve n segments over L cells with spacing sp cells (legacy flex).
+// ctypes/cargs int arrays; out: per-seg [start i32,size i32]. faithful to ratatui try_split.
+// memoizing layout solver: cache lives in cx slot [56] (allocated lazily).
+// key = inputs hash; single-slot per bucket direct-mapped (scenes are static).
+func clsolve(cx, L, sp, ctypes, cargs, out) {
+    n := len(ctypes)
+    cache := peek_i64(cx, 56)
+    hsh := L * 31 + sp * 7 + n * 3 + 1
+    i := 0
+    while i < n {
+        hsh = hsh * 131 + ctypes[i] * 17 + cargs[i]
+        i = i + 1
+    }
+    slot := (hsh & 2147483647) % 128
+    base := cache + slot * 16
+    if peek_i64(base, 0) == hsh {
+        vals := peek_i64(base, 8)
+        i = 0
+        while i < n {
+            poke_i64(out, i * 8, peek_i64(vals, i * 8))
+            i = i + 1
+        }
+        return
+    }
+    lsolve(L, sp, ctypes, cargs, out)
+    // vals in slab bump storage: persistent across frame arenas
+    vals := peek_i64(cx, 64)
+    poke_i64(cx, 64, vals + 8 * n)
+    i = 0
+    while i < n {
+        poke_i64(vals, i * 8, peek_i64(out, i * 8))
+        i = i + 1
+    }
+    poke_i64(base, 0, hsh)
+    poke_i64(base, 8, vals)
+}
+
+func lsolve(L, sp, ctypes, cargs, out) {
+    n := len(ctypes)
+    nv := n * 2 + 2
+    s := solvernew()
+    REQUIRED := 1001001000.0
+    SPACER_EQ := 100100100.0
+    LENGTH_EQ := 10000000.0
+    PCT_EQ := 1000000.0
+    MAXMIN_GE := 100000000.0
+    MAXMIN_EQ := 10000.0
+    FILL_GROW := 1000.0
+    GROW := 100.0
+    EMPTYSTR := 1001000999.0
+    Lf := float(L) * 100.0
+    spf := float(sp) * 100.0
+    vars := alloc(8 * 64)
+    cfs := alloc(8 * 64)
+    // 1. area constraints: v0 EQ REQUIRED 0 ; vlast EQ REQUIRED Lf
+    poke_i64(vars, 0, 0)
+    poke_f64(cfs, 0, 1.0)
+    saddconstraint(s, vars, cfs, 1, 0.0, 3, REQUIRED)
+    poke_i64(vars, 0, nv - 1)
+    poke_f64(cfs, 0, 1.0)
+    saddconstraint(s, vars, cfs, 1, 0.0 - Lf, 3, REQUIRED)
+    // 2. per-variable in-area: vi GE v0 ; vi LE vlast   (expr vi - v0 / vi - vlast)
+    vi := 0
+    while vi < nv {
+        poke_i64(vars, 0, vi)
+        poke_f64(cfs, 0, 1.0)
+        poke_i64(vars, 8, 0)
+        poke_f64(cfs, 8, 0.0 - 1.0)
+        saddconstraint(s, vars, cfs, 2, 0.0, 2, REQUIRED)
+        poke_i64(vars, 0, vi)
+        poke_f64(cfs, 0, 1.0)
+        poke_i64(vars, 8, nv - 1)
+        poke_f64(cfs, 8, 0.0 - 1.0)
+        saddconstraint(s, vars, cfs, 2, 0.0, 1, REQUIRED)
+        vi = vi + 1
+    }
+    // 3. chain: pairs (v1,v2),(v3,v4),... skip(1).tuples(): left LE right
+    vi = 1
+    while vi + 1 < nv {
+        poke_i64(vars, 0, vi)
+        poke_f64(cfs, 0, 1.0)
+        poke_i64(vars, 8, vi + 1)
+        poke_f64(cfs, 8, 0.0 - 1.0)
+        saddconstraint(s, vars, cfs, 2, 0.0, 1, REQUIRED)
+        vi = vi + 2
+    }
+    // 4. legacy flex: inner spacers (pairs (v2,v3),(v4,v5)... except first/last spacer)
+    // spacers are pairs (v0,v1),(v2,v3),...,(v(2n),v(2n+1)): n+1 spacers.
+    si := 1
+    while si < n {
+        start := si * 2
+        endv := si * 2 + 1
+        poke_i64(vars, 0, endv)
+        poke_f64(cfs, 0, 1.0)
+        poke_i64(vars, 8, start)
+        poke_f64(cfs, 8, 0.0 - 1.0)
+        saddconstraint(s, vars, cfs, 2, 0.0 - spf, 3, SPACER_EQ)
+        si = si + 1
+    }
+    // first spacer empty: (v0,v1) size EQ EMPTYSTR 0
+    poke_i64(vars, 0, 1)
+    poke_f64(cfs, 0, 1.0)
+    poke_i64(vars, 8, 0)
+    poke_f64(cfs, 8, 0.0 - 1.0)
+    saddconstraint(s, vars, cfs, 2, 0.0, 3, EMPTYSTR)
+    // Flex::Start: last spacer has_size(area, GROW): (v2n+1 - v2n) - (vlast - v0) = 0
+    poke_i64(vars, 0, 2 * n + 1)
+    poke_f64(cfs, 0, 1.0)
+    poke_i64(vars, 8, 2 * n)
+    poke_f64(cfs, 8, 0.0 - 1.0)
+    poke_i64(vars, 16, nv - 1)
+    poke_f64(cfs, 16, 0.0 - 1.0)
+    poke_i64(vars, 24, 0)
+    poke_f64(cfs, 24, 1.0)
+    saddconstraint(s, vars, cfs, 4, 0.0, 3, GROW)
+    // 5. per-segment constraints. segment i = (v(2i+1), v(2i+2))
+    i := 0
+    while i < n {
+        st := 2 * i + 1
+        en := 2 * i + 2
+        t := ctypes[i]
+        a := cargs[i]
+        if t == 1 {
+            // Length: size EQ LENGTH_EQ a*100
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            saddconstraint(s, vars, cfs, 2, 0.0 - float(a) * 100.0, 3, LENGTH_EQ)
+        }
+        if t == 2 {
+            // Max: size LE MAXMIN_GE a*100 ; size EQ MAXMIN_EQ a*100
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            saddconstraint(s, vars, cfs, 2, 0.0 - float(a) * 100.0, 1, MAXMIN_GE)
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            saddconstraint(s, vars, cfs, 2, 0.0 - float(a) * 100.0, 3, MAXMIN_EQ)
+        }
+        if t == 5 {
+            // Min: size GE MAXMIN_GE a*100 ; size EQ MAXMIN_EQ a*100
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            saddconstraint(s, vars, cfs, 2, 0.0 - float(a) * 100.0, 2, MAXMIN_GE)
+            // non-legacy: segment.has_size(area, FILL_GROW)
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            poke_i64(vars, 16, nv - 1)
+            poke_f64(cfs, 16, 0.0 - 1.0)
+            poke_i64(vars, 24, 0)
+            poke_f64(cfs, 24, 1.0)
+            saddconstraint(s, vars, cfs, 4, 0.0, 3, FILL_GROW)
+        }
+        if t == 3 {
+            // Percentage: size EQ PCT_EQ (vlast - v0) * p/100
+            // expr: en - st - (vlast - v0)*p/100 = 0
+            pf := float(a) / 100.0
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            poke_i64(vars, 16, nv - 1)
+            poke_f64(cfs, 16, 0.0 - pf)
+            poke_i64(vars, 24, 0)
+            poke_f64(cfs, 24, pf)
+            saddconstraint(s, vars, cfs, 4, 0.0, 3, PCT_EQ)
+        }
+        if t == 6 {
+            pf = float(a) / 100.0
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            poke_i64(vars, 16, nv - 1)
+            poke_f64(cfs, 16, 0.0 - pf)
+            poke_i64(vars, 24, 0)
+            poke_f64(cfs, 24, pf)
+            saddconstraint(s, vars, cfs, 4, 0.0, 3, PCT_EQ / 10.0)
+        }
+        if t == 4 {
+            // Fill: size EQ FILL_GROW (vlast - v0)
+            poke_i64(vars, 0, en)
+            poke_f64(cfs, 0, 1.0)
+            poke_i64(vars, 8, st)
+            poke_f64(cfs, 8, 0.0 - 1.0)
+            poke_i64(vars, 16, nv - 1)
+            poke_f64(cfs, 16, 0.0 - 1.0)
+            poke_i64(vars, 24, 0)
+            poke_f64(cfs, 24, 1.0)
+            saddconstraint(s, vars, cfs, 4, 0.0, 3, FILL_GROW)
+        }
+        i = i + 1
+    }
+    // 6. fill pairs: for each pair of fills i<j: (rj*leftsize) EQ GROW (li*rightsize)
+    // scales = fill weights (cargs), all 1 in practice
+    i = 0
+    while i < n {
+        if ctypes[i] == 4 || ctypes[i] == 5 {
+            j := i + 1
+            while j < n {
+                if ctypes[j] == 4 || ctypes[j] == 5 {
+                    li := 1.0
+                    rj := 1.0
+                    if ctypes[i] == 4 {
+                        li = float(cargs[i])
+                    }
+                    if ctypes[j] == 4 {
+                        rj = float(cargs[j])
+                    }
+                    si1 := 2 * i + 1
+                    ei1 := 2 * i + 2
+                    sj1 := 2 * j + 1
+                    ej1 := 2 * j + 2
+                    // rj*(ei1 - si1) - li*(ej1 - sj1) = 0
+                    poke_i64(vars, 0, ei1)
+                    poke_f64(cfs, 0, rj)
+                    poke_i64(vars, 8, si1)
+                    poke_f64(cfs, 8, 0.0 - rj)
+                    poke_i64(vars, 16, ej1)
+                    poke_f64(cfs, 16, 0.0 - li)
+                    poke_i64(vars, 24, sj1)
+                    poke_f64(cfs, 24, li)
+                    saddconstraint(s, vars, cfs, 4, 0.0, 3, GROW)
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    // ALL_SEGMENT_GROW: adjacent segment pairs equal size at WEAK=1
+    i = 0
+    while i + 1 < n {
+        ls1 := 2 * i + 1
+        le1 := 2 * i + 2
+        rs1 := 2 * i + 3
+        re1 := 2 * i + 4
+        poke_i64(vars, 0, le1)
+        poke_f64(cfs, 0, 1.0)
+        poke_i64(vars, 8, ls1)
+        poke_f64(cfs, 8, 0.0 - 1.0)
+        poke_i64(vars, 16, re1)
+        poke_f64(cfs, 16, 0.0 - 1.0)
+        poke_i64(vars, 24, rs1)
+        poke_f64(cfs, 24, 1.0)
+        saddconstraint(s, vars, cfs, 4, 0.0, 3, 1.0)
+        i = i + 1
+    }
+    // read positions: double-rounded variable values
+    i = 0
+    while i < n {
+        stv := svalue(s, 2 * i + 1)
+        env := svalue(s, 2 * i + 2)
+        sc := dround(stv)
+        ec := dround(env)
+        poke_i32(out, i * 8, sc)
+        poke_i32(out, i * 8 + 4, ec - sc)
+        i = i + 1
+    }
+}

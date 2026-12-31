@@ -1,0 +1,404 @@
+// bench driver: exact replication of tools/bench main.rs contract
+// args: scene w h frames warmup check
+
+// scene static data built once: lines/styles. global mem bag indexed by scene.
+func sceneinit(scene) {
+    p := alloc(256)
+    if scene == "block" {
+        tl := linealloc(2)
+        linesethdr(tl, 1, -1, -1, -1, 0, 0)
+        linesetspan(tl, 0, s2m("Block Widget"), -1, -1, -1, 1, 0)
+        linesetspan(tl, 1, s2m(" (Press 'q' to quit)"), -1, -1, -1, 0, 0)
+        linesetn(tl, 2)
+        poke_i64(p, 0, tl)
+        t1 := linealloc(1)
+        linesethdr(t1, 0, -1, -1, -1, 0, 0)
+        linesetspan(t1, 0, s2m("Bordered block"), -1, -1, -1, 0, 0)
+        linesetn(t1, 1)
+        poke_i64(p, 8, t1)
+        t2 := linealloc(1)
+        linesethdr(t2, 0, -1, -1, -1, 0, 0)
+        linesetspan(t2, 0, s2m("Styled block"), -1, -1, -1, 0, 0)
+        linesetn(t2, 1)
+        poke_i64(p, 16, t2)
+        t3 := linealloc(1)
+        linesethdr(t3, 0, -1, -1, -1, 0, 0)
+        linesetspan(t3, 0, s2m("Custom borders"), -1, -1, -1, 0, 0)
+        linesetn(t3, 1)
+        poke_i64(p, 24, t3)
+        poke_i64(p, 32, stalloc(-1, -1, -1, 0, 0))
+        poke_i64(p, 40, stalloc(5, 1, -1, 1 | 4, 0))
+        poke_i64(p, 48, stalloc(2, -1, -1, 0, 0))
+    }
+    if scene == "table" {
+        tl := linealloc(2)
+        linesethdr(tl, 1, -1, -1, -1, 0, 0)
+        linesetspan(tl, 0, s2m("Table Widget"), -1, -1, -1, 1, 0)
+        linesetspan(tl, 1, s2m(" (Press 'q' to quit and arrow keys to navigate)"), -1, -1, -1, 0, 0)
+        linesetn(tl, 2)
+        poke_i64(p, 0, tl)
+        // cell texts
+        poke_i64(p, 8, s2m("Ingredient"))
+        poke_i64(p, 16, s2m("Quantity"))
+        poke_i64(p, 24, s2m("Macros"))
+        poke_i64(p, 32, s2m("Eggplant"))
+        poke_i64(p, 40, s2m("1 medium"))
+        poke_i64(p, 48, s2m("25 kcal, 6g carbs, 1g protein"))
+        poke_i64(p, 56, s2m("Tomato"))
+        poke_i64(p, 64, s2m("2 large"))
+        poke_i64(p, 72, s2m("44 kcal, 10g carbs, 2g protein"))
+        poke_i64(p, 80, s2m("Zucchini"))
+        poke_i64(p, 88, s2m("1 medium"))
+        poke_i64(p, 96, s2m("33 kcal, 7g carbs, 2g protein"))
+        poke_i64(p, 104, s2m("Bell Pepper"))
+        poke_i64(p, 112, s2m("1 medium"))
+        poke_i64(p, 120, s2m("24 kcal, 6g carbs, 1g protein"))
+        poke_i64(p, 128, s2m("Garlic"))
+        poke_i64(p, 136, s2m("2 cloves"))
+        poke_i64(p, 144, s2m("9 kcal, 2g carbs, 0.4g protein"))
+        poke_i64(p, 152, s2m("Ratatouille Recipe"))
+        poke_i64(p, 160, s2m(""))
+        poke_i64(p, 168, s2m("135 kcal, 31g carbs, 6.4g protein"))
+        poke_i64(p, 176, s2m("🍴 "))
+    }
+    if scene == "canvas" {
+        tl := linealloc(2)
+        linesethdr(tl, 1, -1, -1, -1, 0, 0)
+        linesetspan(tl, 0, s2m("Canvas Widget"), -1, -1, -1, 1, 0)
+        linesetspan(tl, 1, s2m(" (Press 'q' to quit)"), -1, -1, -1, 0, 0)
+        linesetn(tl, 2)
+        poke_i64(p, 0, tl)
+        poke_i64(p, 8, worlddata())
+    }
+    if scene == "chart" {
+        tl := linealloc(2)
+        linesethdr(tl, 1, -1, -1, -1, 0, 0)
+        linesetspan(tl, 0, s2m("Chart Widget"), -1, -1, -1, 1, 0)
+        linesetspan(tl, 1, s2m(" (Press 'q' to quit)"), -1, -1, -1, 0, 0)
+        linesetn(tl, 2)
+        poke_i64(p, 0, tl)
+    }
+    if scene == "sparkline" {
+        tl := linealloc(2)
+        linesethdr(tl, 1, -1, -1, -1, 0, 0)
+        linesetspan(tl, 0, s2m("Sparkline Widget"), -1, -1, -1, 1, 0)
+        linesetspan(tl, 1, s2m(" (Press 'q' to quit)"), -1, -1, -1, 0, 0)
+        linesetn(tl, 2)
+        poke_i64(p, 0, tl)
+    }
+    if scene == "paragraph" {
+        tl := linealloc(2)
+        linesethdr(tl, 1, -1, -1, -1, 0, 0)
+        linesetspan(tl, 0, s2m("Paragraph Widget"), -1, -1, -1, 1, 0)
+        linesetspan(tl, 1, s2m(" (Press 'q' to quit)"), -1, -1, -1, 0, 0)
+        linesetn(tl, 2)
+        poke_i64(p, 0, tl)
+        poke_i64(p, 8, s2m("Centered text"))
+        poke_i64(p, 16, s2m("with multiple lines."))
+        poke_i64(p, 24, s2m("Check out the recipe!"))
+        poke_i64(p, 32, stalloc(16, -1, -1, 0, 0))
+        poke_i64(p, 40, stalloc(-1, -1, -1, 0, 0))
+    }
+    return p
+}
+
+func render_scene(cx, scene, i, w, h, sd) {
+    buf := curbuf(cx)
+    if scene == "blank" {
+        return
+    }
+    if scene == "label" {
+        sp := s2m("Frame A")
+        setstringn(buf, 0, 0, sp, w, -1, -1, -1, 0, 0)
+        return
+    }
+    if scene == "block" {
+        // vertical [Length(1), Fill(1)] spacing 1
+        vout := alloc(4 * 8)
+        clsolve(cx, h, 1, []int{1, 4}, []int{1, 1}, vout)
+        topy := peek_i32(vout, 0)
+        mainy := peek_i32(vout, 8)
+        mainh := peek_i32(vout, 12)
+        // title centered in top row
+        renderline(buf, 0, topy, w, peek_i64(sd, 0))
+        // horizontal [Percentage(33)x3] spacing 1 over main area
+        hout := alloc(6 * 8)
+        clsolve(cx, w, 1, []int{3, 3, 3}, []int{33, 33, 33}, hout)
+        stdef := peek_i64(sd, 32)
+        ststyled := peek_i64(sd, 40)
+        stred := peek_i64(sd, 48)
+        k := 0
+        while k < 3 {
+            bx := peek_i32(hout, k * 8)
+            bw2 := peek_i32(hout, k * 8 + 4)
+            if k == 0 {
+                renderblock(buf, bx, mainy, bw2, mainh, peek_i64(sd, 8), stdef, stdef, 0)
+            }
+            if k == 1 {
+                renderblock(buf, bx, mainy, bw2, mainh, peek_i64(sd, 16), ststyled, stdef, 0)
+            }
+            if k == 2 {
+                renderblock(buf, bx, mainy, bw2, mainh, peek_i64(sd, 24), stdef, stred, 1)
+            }
+            k = k + 1
+        }
+        free(vout)
+        free(hout)
+        return
+    }
+    if scene == "paragraph" {
+        vout := alloc(4 * 8)
+        clsolve(cx, h, 1, []int{1, 4}, []int{1, 1}, vout)
+        topy := peek_i32(vout, 0)
+        mainy := peek_i32(vout, 8)
+        mainh := peek_i32(vout, 12)
+        renderline(buf, 0, topy, w, peek_i64(sd, 0))
+        hout := alloc(4 * 8)
+        clsolve(cx, w, 1, []int{3, 3}, []int{50, 50}, hout)
+        fx := peek_i32(hout, 0)
+        fw := peek_i32(hout, 4)
+        sx := peek_i32(hout, 8)
+        sw := peek_i32(hout, 12)
+        whitest := peek_i64(sd, 32)
+        deftextst := peek_i64(sd, 40)
+        // first: centered paragraph, truncator (no wrap)
+        inp1 := alloc(8 * 8)
+        k := 0
+        while k < 3 {
+            lp := linealloc(1)
+            linesethdr(lp, -1, -1, -1, -1, 0, 0)
+            linesetspan(lp, 0, peek_i64(sd, 8 + k * 8), -1, -1, -1, 0, 0)
+            linesetn(lp, 1)
+            poke_i64(inp1, k * 8, parseline(lp, deftextst))
+            k = k + 1
+        }
+        renderparagraph(buf, fx, mainy, fw, mainh, inp1, 3, 1, whitest, -1)
+        // second: wrapped paragraph, trim=true, align left
+        inp2 := alloc(8 * 8)
+        // line1: "Recipe: Ratatouille" plain
+        lp := linealloc(1)
+        linesethdr(lp, -1, -1, -1, -1, 0, 0)
+        linesetspan(lp, 0, s2m("Recipe: Ratatouille"), -1, -1, -1, 0, 0)
+        linesetn(lp, 1)
+        poke_i64(inp2, 0, parseline(lp, deftextst))
+        // line2: "Ingredients:" bold
+        lp = linealloc(1)
+        linesethdr(lp, -1, -1, -1, -1, 0, 0)
+        linesetspan(lp, 0, s2m("Ingredients:"), -1, -1, -1, 1, 0)
+        linesetn(lp, 1)
+        poke_i64(inp2, 8, parseline(lp, deftextst))
+        // line3: Bell Peppers / , Eggplant italic / , Tomatoes bold / , Onion
+        lp = linealloc(4)
+        linesethdr(lp, -1, -1, -1, -1, 0, 0)
+        linesetspan(lp, 0, s2m("Bell Peppers"), -1, -1, -1, 0, 0)
+        linesetspan(lp, 1, s2m(", Eggplant"), -1, -1, -1, 4, 0)
+        linesetspan(lp, 2, s2m(", Tomatoes"), -1, -1, -1, 1, 0)
+        linesetspan(lp, 3, s2m(", Onion"), -1, -1, -1, 0, 0)
+        linesetn(lp, 4)
+        poke_i64(inp2, 16, parseline(lp, deftextst))
+        // line4: "Secret Ingredient: " underlined + masked red (17 asterisks)
+        lp = linealloc(2)
+        linesethdr(lp, -1, -1, -1, -1, 0, 0)
+        linesetspan(lp, 0, s2m("Secret Ingredient: "), -1, -1, -1, 8, 0)
+        linesetspan(lp, 1, s2m("*****************"), 2, -1, -1, 0, 0)
+        linesetn(lp, 2)
+        poke_i64(inp2, 24, parseline(lp, deftextst))
+        // line5: "Instructions:" bold yellow
+        lp = linealloc(1)
+        linesethdr(lp, -1, -1, -1, -1, 0, 0)
+        linesetspan(lp, 0, s2m("Instructions:"), 4, -1, -1, 1, 0)
+        linesetn(lp, 1)
+        poke_i64(inp2, 32, parseline(lp, deftextst))
+        // line6: long line green italic, repeat depends on area width
+        short := s2m("Slice, layer, and bake the vegetables. ")
+        reps := sw / mlen(short) + 2
+        total := mlen(short) * reps
+        longline := alloc(4 + total + 1)
+        poke_i32(longline, 0, total)
+        k = 0
+        while k < total {
+            poke_u8(longline, 4 + k, peek_u8(short, 4 + k % mlen(short)))
+            k = k + 1
+        }
+        lp = linealloc(1)
+        linesethdr(lp, -1, -1, -1, -1, 0, 0)
+        linesetspan(lp, 0, longline, 3, -1, -1, 4, 0)
+        linesetn(lp, 1)
+        poke_i64(inp2, 40, parseline(lp, deftextst))
+        renderparagraph(buf, sx, mainy, sw, mainh, inp2, 6, 0, whitest, 1)
+        free(vout)
+        free(hout)
+        return
+    }
+    if scene == "sparkline" {
+        vout := alloc(8 * 8)
+        clsolve(cx, h, 1, []int{1, 2, 4, 4}, []int{1, 2, 1, 1}, vout)
+        topy := peek_i32(vout, 0)
+        fy := peek_i32(vout, 8)
+        fh := peek_i32(vout, 12)
+        sy := peek_i32(vout, 16)
+        sh := peek_i32(vout, 20)
+        renderline(buf, 0, topy, w, peek_i64(sd, 0))
+        // first sparkline: data 1..10 repeating width times, ltr, cyan fg, max 10
+        ndata := 10 * w
+        data := alloc(ndata * 8)
+        k := 0
+        while k < ndata {
+            poke_i64(data, k * 8, k % 10 + 1)
+            k = k + 1
+        }
+        rendersparkline(buf, 0, fy, w, fh, data, ndata, 10, 0, 7, -1, -1, 0, 0)
+        // sine wave: rtl, magenta on black, max 100
+        data2 := alloc(w * 8)
+        phase := float(i) * 0.2
+        k = 0
+        while k < w {
+            angle := float(k) * 0.5 + phase
+            v := int(round((sin(angle) * 3.0 + 3.0) * 10.0))
+            poke_i64(data2, k * 8, v)
+            k = k + 1
+        }
+        rendersparkline(buf, 0, sy, w, sh, data2, w, 100, 1, 6, 1, -1, 0, 0)
+        free(vout)
+        return
+    }
+    if scene == "table" {
+        vout := alloc(4 * 8)
+        clsolve(cx, h, 1, []int{1, 4}, []int{1, 1}, vout)
+        topy := peek_i32(vout, 0)
+        mainy := peek_i32(vout, 8)
+        mainh := peek_i32(vout, 12)
+        renderline(buf, 0, topy, w, peek_i64(sd, 0))
+        // table widget faithful render
+        whitest := stalloc(16, -1, -1, 0, 0)
+        bufsetstyle(buf, 0, mainy, w, mainh, whitest)
+        selw := 3
+        cols := alloc(3 * 8)
+        clsolve(cx, w - selw, 1, []int{3, 3, 3}, []int{30, 20, 50}, cols)
+        rl := alloc(7 * 8)
+        clsolve(cx, mainh, 0, []int{1, 1, 1, 5, 1, 1, 1}, []int{0, 1, 1, 0, 0, 1, 0}, rl)
+        hy := mainy + peek_i32(rl, 8)
+        ry0 := mainy + peek_i32(rl, 24)
+        rh := peek_i32(rl, 28)
+        fy := mainy + peek_i32(rl, 40)
+        // header: bold over area, plain cells
+        boldst := stalloc(-1, -1, -1, 1, 0)
+        bufsetstyle(buf, 0, hy, w, 1, boldst)
+        c := 0
+        while c < 3 {
+            cx := selw + peek_i32(cols, c * 8)
+            cw := peek_i32(cols, c * 8 + 4)
+            renderspan(buf, cx, hy, peek_i64(sd, 8 + c * 8), cw, -1, -1, -1, 0, 0)
+            c = c + 1
+        }
+        // rows: plain, selection symbol on selected
+        selr := i % 5
+        selc := i % 3
+        r := 0
+        while r < 5 {
+            ry := ry0 + r
+            if r == selr {
+                setstringn(buf, 0, ry, peek_i64(sd, 176), selw, -1, -1, -1, 0, 0)
+            }
+            base := 32 + r * 24
+            c = 0
+            while c < 3 {
+                cx := selw + peek_i32(cols, c * 8)
+                cw := peek_i32(cols, c * 8 + 4)
+                sp := peek_i64(sd, base + c * 8)
+                renderspan(buf, cx, ry, sp, cw, -1, -1, -1, 0, 0)
+                c = c + 1
+            }
+            r = r + 1
+        }
+        // footer: italic over area
+        itst := stalloc(-1, -1, -1, 4, 0)
+        bufsetstyle(buf, 0, fy, w, 1, itst)
+        c = 0
+        while c < 3 {
+            cx := selw + peek_i32(cols, c * 8)
+            cw := peek_i32(cols, c * 8 + 4)
+            renderspan(buf, cx, fy, peek_i64(sd, 152 + c * 8), cw, -1, -1, -1, 0, 0)
+            c = c + 1
+        }
+        // highlight overlays
+        rowhl := stalloc(-1, 1, -1, 1, 0)
+        colhl := stalloc(8, -1, -1, 0, 0)
+        cellhl := stalloc(4, -1, -1, 64, 0)
+        sely := ry0 + selr
+        bufsetstyle(buf, 0, sely, w, 1, rowhl)
+        colx := selw + peek_i32(cols, selc * 8)
+        colw := peek_i32(cols, selc * 8 + 4)
+        bufsetstyle(buf, colx, ry0, colw, rh, colhl)
+        bufsetstyle(buf, colx, sely, colw, 1, cellhl)
+        free(vout)
+        free(cols)
+        free(rl)
+        return
+    }
+    if scene == "chart" {
+        vout := alloc(4 * 8)
+        clsolve(cx, h, 1, []int{1, 4}, []int{1, 1}, vout)
+        topy := peek_i32(vout, 0)
+        mainy := peek_i32(vout, 8)
+        mainh := peek_i32(vout, 12)
+        renderline(buf, 0, topy, w, peek_i64(sd, 0))
+        renderchart(buf, 0, mainy, w, mainh, cx)
+        free(vout)
+        return
+    }
+    if scene == "canvas" {
+        vout := alloc(4 * 8)
+        clsolve(cx, h, 1, []int{1, 4}, []int{1, 1}, vout)
+        topy := peek_i32(vout, 0)
+        mainy := peek_i32(vout, 8)
+        mainh := peek_i32(vout, 12)
+        renderline(buf, 0, topy, w, peek_i64(sd, 0))
+        // horizontal [Percentage(100)] spacing 1 over main area
+        hout := alloc(2 * 8)
+        clsolve(cx, w, 1, []int{3}, []int{100}, hout)
+        ax := peek_i32(hout, 0)
+        aw := peek_i32(hout, 4)
+        rendercanvasscene(buf, ax, mainy, aw, mainh, peek_i64(sd, 8))
+        free(vout)
+        free(hout)
+        return
+    }
+    render_widget_scene(cx, scene, i, w, h, sd)
+}
+
+func main() {
+    a := args()
+    scene := a[1]
+    w := parse_int(a[2])
+    h := parse_int(a[3])
+    frames := parse_int(a[4])
+    warmup := parse_int(a[5])
+    check := 0
+    if len(a) > 6 { if a[6] == "check" { check = 1 } }
+    cx := terminit(w, h)
+    sd := sceneinit(scene)
+    scratch := alloc(w * h * 40 + 64)
+    start := mono_ns()
+    i := 0
+    total := frames + warmup
+    while i < total {
+        if i == warmup {
+            start = mono_ns()
+        }
+        arena {
+            render_scene(cx, scene, i, w, h, sd)
+        }
+        rbuf := curbuf(cx)
+        flushdiff(cx)
+        if check == 1 {
+            dumpbuf(rbuf, scratch)
+        }
+        i = i + 1
+    }
+    if check == 0 {
+        elapsed := mono_ns() - start
+        println(elapsed)
+        dumpbuf(prevbuf(cx), scratch)
+    }
+}

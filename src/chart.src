@@ -1,0 +1,363 @@
+// ---- chart widget (faithful port of ratatui chart.rs for the example scene) ----
+// scene specifics: x labels ["0%","50%","100%"], y labels ["0","10","20"],
+// titles "Hustle"(blue)/"Profit"(blue), legend TopRight, 2 datasets braille.
+// colors: Blue=5 Red=2 White=16
+
+// write a unicode line-drawing char into a cell with no style change except given fg (-1 keep)
+func chartsym(buf, x, y, cpv, fg) {
+    bw := bufw(buf)
+    bh := bufh(buf)
+    if x < 0 || x >= bw || y < 0 || y >= bh { return }
+    cp := cellptr(buf, x, y)
+    if cpv < 128 {
+        poke_u8(cp, 0, 1)
+        poke_i64(cp, 1, 0)
+        poke_u8(cp, 1, cpv)
+    } else {
+        poke_u8(cp, 0, 3)
+        poke_i64(cp, 1, 0)
+        poke_u8(cp, 1, 224 + (cpv / 4096))
+        poke_u8(cp, 2, 128 + ((cpv / 64) % 64))
+        poke_u8(cp, 3, 128 + (cpv % 64))
+    }
+    if fg >= 0 { poke_u8(cp, 9, fg) }
+}
+
+// render the chart into buf area (x,y,w,h). data arrays are f64 in memory.
+func renderchart(buf, x, y, w, h, cx) {
+    if h == 0 || w == 0 { return }
+    left := x
+    top := y
+    right := x + w
+    bottom := y + h
+    // layout
+    lx := left
+    ly := bottom - 1
+    label_x := -1
+    if ly > top {
+        label_x = ly
+        ly = ly - 1
+    }
+    label_y := lx
+    // max_width_of_labels_left_of_y_axis: y labels max width 2 ("10","20"),
+    // first x label "0%" width 2, alignment Left: 2-1=1 -> max(2,1)=2, cap w/3
+    mw := 2
+    if mw > w / 3 { mw = w / 3 }
+    lx = lx + mw
+    axis_x := -1
+    if ly > top {
+        axis_x = ly
+        ly = ly - 1
+    }
+    axis_y := -1
+    if lx + 1 < right {
+        axis_y = lx
+        lx = lx + 1
+    }
+    gw := right - lx
+    if gw < 0 { gw = 0 }
+    gh := ly - top + 1
+    if gh < 0 { gh = 0 }
+    gx := lx
+    gy := top
+    // titles: x title width 6, y title width 6
+    tx := -1
+    ty := -1
+    if 6 < gw && gh > 2 {
+        tx = gx + gw - 6
+    }
+    if 7 < gw && gh > 2 {
+        ty = gx
+    }
+    // legend layout: names widths max("Stonks"=6,"Not stonks"=10)=10 -> lw=12 lh=4
+    innerw := 10
+    legw := innerw + 2
+    legh := 4
+    // hidden legend constraints ratio 1/4 of graph area: max sizes
+    // (only used as a cap; compute: horizontal ratio 1/4 over graph area width)
+    // ratatui: layout with Flex::Start of Ratio(1,4) — width = gw/4 (rounded)
+    lout := alloc(8)
+    clsolve(cx, gw, 0, []int{6}, []int{25}, lout)
+    maxlw := peek_i32(lout, 4)
+    clsolve(cx, gh, 0, []int{6}, []int{25}, lout)
+    maxlh := peek_i32(lout, 4)
+    free(lout)
+    legxx := -1
+    legyy := -1
+    if innerw > 0 && legw <= maxlw && legh <= maxlh {
+        // TopRight: x title width nonzero (6) and y title width nonzero (6)
+        heightmargin := gh - legh
+        if tx >= 0 { heightmargin = heightmargin - 1 }
+        if ty >= 0 { heightmargin = heightmargin - 1 }
+        if heightmargin >= 0 {
+            if legw + 6 > gw {
+                legxx = gx + gw - legw
+                legyy = gy + 1
+            } else {
+                legxx = gx + gw - legw
+                legyy = gy
+            }
+        }
+    }
+    // render x labels
+    if label_x >= 0 {
+        wbt := gw / 3
+        // first label "0%" right-aligned in area (left..gx) : min_x=left max_x=gx
+        falw := gx - left
+        if falw > 0 {
+            renderlinetrunc(buf, left, label_x, falw, sdlabel(0), 2)
+        }
+        // middle label "50%" centered at x = gx + 1*wbt + 1 width wbt-1
+        if wbt - 1 > 0 {
+            renderlinetrunc(buf, gx + wbt + 1, label_x, wbt - 1, sdlabel(1), 1)
+        }
+        // last label "100%" right-aligned in last tick
+        renderlinetrunc(buf, gx + gw - wbt, label_x, wbt, sdlabel(2), 2)
+    }
+    // render y labels: dy = i*(gh-1)/(len-1); labels "0","10","20"
+    i := 0
+    while i < 3 {
+        dy := i * (gh - 1) / 2
+        if dy < gy + gh {
+            lyy := gy + gh - 1 - dy
+            lw2 := gx - left - 1
+            if lw2 > 0 && lyy >= top {
+                renderlinetrunc(buf, label_y, lyy, lw2, sdylabel(i), 0)
+            }
+        }
+        i = i + 1
+    }
+    // axis lines: horizontal '─' U+2500 at axis_x over [gx, gx+gw); vertical '│' U+2502 at axis_y
+    if axis_x >= 0 {
+        xx := gx
+        while xx < gx + gw {
+            chartsym(buf, xx, axis_x, 0x2500, -1)
+            xx = xx + 1
+        }
+    }
+    if axis_y >= 0 {
+        yy := gy
+        while yy < gy + gh {
+            chartsym(buf, axis_y, yy, 0x2502, -1)
+            yy = yy + 1
+        }
+    }
+    if axis_x >= 0 && axis_y >= 0 {
+        chartsym(buf, axis_y, axis_x, 0x2514, -1)
+    }
+    // canvas: braille grids for two layers
+    cw := gw
+    ch := gh
+    if cw > 0 && ch > 0 {
+        g0 := bvnew(cw, ch)
+        g1 := bvnew(cw, ch)
+        resx := float(cw) * 2.0
+        resy := float(ch) * 4.0
+        pn := pnnew(resx, resy, 0.0, 10.0, 0.0, 20.0)
+        out := alloc(8)
+        // dataset 0 (downward, red=2, area fill to 0.0): points then filled lines
+        chartdata(pn, g0, out, 1)
+        // dataset 1 (upward, blue=5, line): points then lines
+        chartdata(pn, g1, out, 0)
+        bvcomposite(g0, buf, gx, gy)
+        bvcomposite(g1, buf, gx, gy)
+        free(g0)
+        free(g1)
+        free(pn)
+        free(out)
+    }
+    // titles with original style reset (default): bg/fg reset — reset cells first
+    if tx >= 0 {
+        tw := gx + gw - tx
+        if tw > 6 { tw = 6 }
+        bufsetstyle(buf, tx, ly, tw, 1, stalloc(0, 0, 0, 0, 0))
+        renderlinetrunc(buf, tx, ly, tw, sdtitle(0), 0)
+    }
+    if ty >= 0 {
+        tw2 := gx + gw - ty
+        if tw2 > 6 { tw2 = 6 }
+        bufsetstyle(buf, ty, gy, tw2, 1, stalloc(0, 0, 0, 0, 0))
+        renderlinetrunc(buf, ty, gy, tw2, sdtitle(1), 0)
+    }
+    // legend: bordered block + names
+    if legxx >= 0 {
+        bufsetstyle(buf, legxx, legyy, legw, legh, stalloc(0, 0, 0, 0, 0))
+        renderblockplain(buf, legxx, legyy, legw, legh)
+        bufsetstyle(buf, legxx + 1, legyy + 1, legw - 2, 1, stalloc(2, -1, -1, 0, 0))
+        renderlinetrunc(buf, legxx + 1, legyy + 1, legw - 2, sdlegend(0), 0)
+        bufsetstyle(buf, legxx + 1, legyy + 2, legw - 2, 1, stalloc(5, -1, -1, 0, 0))
+        renderlinetrunc(buf, legxx + 1, legyy + 2, legw - 2, sdlegend(1), 0)
+    }
+}
+
+// solve single-constraint ratio layout, returns segment size in cells (helper)
+func lsolve1(L, ctype, num, den) {
+    out := alloc(8)
+    lsolve(L, 0, []int{6}, []int{num * 100 / den}, out)
+    r := peek_i32(out, 4)
+    free(out)
+    return r
+}
+
+// draw one dataset into grid: fill=1 means downward area dataset (red), 0 = upward line (blue)
+func chartdata(pn, g, out, isfill) {
+    // data tables in static memory, lazily built
+    dp := chartcoords(isfill)
+    color := 5
+    if isfill == 1 { color = 2 }
+    // points first
+    i := 0
+    while i < 11 {
+        xv := peek_f64(dp, i * 16)
+        yv := peek_f64(dp, i * 16 + 8)
+        if pngetpoint(pn, xv, yv, out) == 1 {
+            bvpaint(g, peek_i32(out, 0), peek_i32(out, 4), color)
+        }
+        i = i + 1
+    }
+    // lines / filled lines for windows(2)
+    i = 0
+    while i < 10 {
+        x1 := peek_f64(dp, i * 16)
+        y1 := peek_f64(dp, i * 16 + 8)
+        x2 := peek_f64(dp, i * 16 + 16)
+        y2 := peek_f64(dp, i * 16 + 24)
+        clipped := alloc(32)
+        if csclip(x1, y1, x2, y2, 0.0, 10.0, 0.0, 20.0, clipped) == 1 {
+            cx1 := peek_f64(clipped, 0)
+            cy1 := peek_f64(clipped, 8)
+            cx2 := peek_f64(clipped, 16)
+            cy2 := peek_f64(clipped, 24)
+            o1 := alloc(8)
+            o2 := alloc(8)
+            if pngetpoint(pn, cx1, cy1, o1) == 1 {
+                if pngetpoint(pn, cx2, cy2, o2) == 1 {
+                    yfill := -1
+                    if isfill == 1 {
+                        // fill_to_y 0.0 clamped to bounds; get_point(x1, 0.0)
+                        fy := 0.0
+                        if fy < 0.0 { fy = 0.0 }
+                        if fy > 20.0 { fy = 20.0 }
+                        fo := alloc(8)
+                        if pngetpoint(pn, cx1, fy, fo) == 1 {
+                            yfill = peek_i32(fo, 4)
+                        }
+                        free(fo)
+                    }
+                    linepoints(g, peek_i32(o1, 0), peek_i32(o1, 4), peek_i32(o2, 0), peek_i32(o2, 4), color, yfill)
+                }
+            }
+            free(o1)
+            free(o2)
+        }
+        free(clipped)
+        i = i + 1
+    }
+}
+
+// chart data tables: 11 points each, interleaved x,y f64
+func chartcoords(isfill) {
+    p := alloc(11 * 16)
+    if isfill == 1 {
+        ys := []int{100, 80, 85, 60, 70, 50, 55, 40, 35, 15, 25}
+        i := 0
+        while i < 11 {
+            poke_f64(p, i * 16, float(i))
+            poke_f64(p, i * 16 + 8, float(ys[i]) / 10.0)
+            i = i + 1
+        }
+    } else {
+        ys := []int{100, 140, 120, 150, 125, 160, 130, 180, 170, 190, 200}
+        i := 0
+        while i < 11 {
+            poke_f64(p, i * 16, float(i))
+            poke_f64(p, i * 16 + 8, float(ys[i]) / 10.0)
+            i = i + 1
+        }
+    }
+    return p
+}
+
+// ---- chart scene helpers: static label lines ----
+func sdlabel(i) {
+    // x labels: plain lines single span
+    p := alloc(200)
+    if i == 0 { poke_i64(p, 0, s2m("0%")) }
+    if i == 1 { poke_i64(p, 0, s2m("50%")) }
+    if i == 2 { poke_i64(p, 0, s2m("100%")) }
+    poke_i64(p, 8, -1)
+    return p
+}
+func sdylabel(i) {
+    p := alloc(200)
+    if i == 0 { poke_i64(p, 0, s2m("0")) }
+    if i == 1 { poke_i64(p, 0, s2m("10")) }
+    if i == 2 { poke_i64(p, 0, s2m("20")) }
+    poke_i64(p, 8, -1)
+    return p
+}
+func sdtitle(i) {
+    p := alloc(200)
+    if i == 0 { poke_i64(p, 0, s2m("Hustle")) }
+    if i == 1 { poke_i64(p, 0, s2m("Profit")) }
+    poke_i64(p, 8, 5)
+    return p
+}
+func sdlegend(i) {
+    p := alloc(200)
+    if i == 0 {
+        poke_i64(p, 0, s2m("Not stonks"))
+        poke_i64(p, 8, 2)
+    }
+    if i == 1 {
+        poke_i64(p, 0, s2m("Stonks"))
+        poke_i64(p, 8, 5)
+    }
+    return p
+}
+
+// render a single-span line [0]sptr [8]fg(-1 none) into width w with alignment 0/1/2
+func renderlinetrunc(buf, x, y, w, lp, align) {
+    if w <= 0 { return }
+    sp := peek_i64(lp, 0)
+    fg := peek_i64(lp, 8)
+    lw := strwidth(sp)
+    indent := 0
+    if lw <= w {
+        if align == 1 { indent = (w - lw) / 2 }
+        if align == 2 { indent = w - lw }
+    } else {
+        if align == 1 { indent = 0 - (lw - w) / 2 }
+        if align == 2 { indent = 0 - (lw - w) }
+    }
+    fgi := int(fg)
+    renderspan(buf, x + indent, y, sp, w, fgi, -1, -1, 0, 0)
+}
+
+// plain bordered block (no title): renders border symbols
+func renderblockplain(buf, x, y, w, h) {
+    vl := s2m("│")
+    ht := s2m("─")
+    vr := s2m("│")
+    hb := s2m("─")
+    tl := s2m("┌")
+    tr := s2m("┐")
+    bl := s2m("└")
+    br := s2m("┘")
+    xx := x + 1
+    while xx < x + w - 1 {
+        putsym(buf, xx, y, ht, -1, -1, -1, 0, 0)
+        putsym(buf, xx, y + h - 1, hb, -1, -1, -1, 0, 0)
+        xx = xx + 1
+    }
+    yy := y + 1
+    while yy < y + h - 1 {
+        putsym(buf, x, yy, vl, -1, -1, -1, 0, 0)
+        putsym(buf, x + w - 1, yy, vr, -1, -1, -1, 0, 0)
+        yy = yy + 1
+    }
+    putsym(buf, x, y, tl, -1, -1, -1, 0, 0)
+    putsym(buf, x + w - 1, y, tr, -1, -1, -1, 0, 0)
+    putsym(buf, x, y + h - 1, bl, -1, -1, -1, 0, 0)
+    putsym(buf, x + w - 1, y + h - 1, br, -1, -1, -1, 0, 0)
+}

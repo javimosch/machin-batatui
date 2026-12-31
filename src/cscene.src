@@ -1,0 +1,75 @@
+// ---- canvas scene: world map + shapes (faithful port) ----
+
+// draw a clipped world-coordinate line into grid (no fill)
+func drawclippedline(g, pn, x1, y1, x2, y2, color) {
+    clipped := alloc(32)
+    if csclip(x1, y1, x2, y2, peek_f64(pn, 16), peek_f64(pn, 24), peek_f64(pn, 32), peek_f64(pn, 40), clipped) == 1 {
+        o1 := alloc(8)
+        o2 := alloc(8)
+        cx1 := peek_f64(clipped, 0)
+        cy1 := peek_f64(clipped, 8)
+        cx2 := peek_f64(clipped, 16)
+        cy2 := peek_f64(clipped, 24)
+        if pngetpoint(pn, cx1, cy1, o1) == 1 {
+            if pngetpoint(pn, cx2, cy2, o2) == 1 {
+                linepoints(g, peek_i32(o1, 0), peek_i32(o1, 4), peek_i32(o2, 0), peek_i32(o2, 4), color, -1)
+            }
+        }
+        free(o1)
+        free(o2)
+    }
+    free(clipped)
+}
+
+func rendercanvasscene(buf, x, y, w, h, wdata) {
+    if w <= 0 || h <= 0 { return }
+    // single braille layer pair: map layer then shapes layer
+    g0 := bvnew(w, h)
+    g1 := bvnew(w, h)
+    resx := float(w) * 2.0
+    resy := float(h) * 4.0
+    pn := pnnew(resx, resy, 0.0 - 180.0, 180.0, 0.0 - 90.0, 90.0)
+    out := alloc(8)
+    // layer 0: world map points, white=16
+    n := worldn()
+    i := 0
+    while i < n {
+        xv := float(peek_i64(wdata, i * 16)) / 100000.0
+        yv := float(peek_i64(wdata, i * 16 + 8)) / 100000.0
+        if pngetpoint(pn, xv, yv, out) == 1 {
+            bvpaint(g0, peek_i32(out, 0), peek_i32(out, 4), 16)
+        }
+        i = i + 1
+    }
+    // layer 1: line (0,10)-(10,10) blue=5
+    drawclippedline(g1, pn, 0.0, 10.0, 10.0, 10.0, 5)
+    // rectangle x10 y20 w10 h10 green=3: 4 lines
+    drawclippedline(g1, pn, 10.0, 20.0, 10.0, 30.0, 3)
+    drawclippedline(g1, pn, 10.0, 30.0, 20.0, 30.0, 3)
+    drawclippedline(g1, pn, 20.0, 20.0, 20.0, 30.0, 3)
+    drawclippedline(g1, pn, 10.0, 20.0, 20.0, 20.0, 3)
+    // city points red=2
+    cities := alloc(8 * 8)
+    poke_f64(cities, 0, 2.3522)
+    poke_f64(cities, 8, 48.8566)
+    poke_f64(cities, 16, 0.0 - 122.3321)
+    poke_f64(cities, 24, 47.6062)
+    poke_f64(cities, 32, 0.0 - 79.3837)
+    poke_f64(cities, 40, 43.6511)
+    poke_f64(cities, 48, 32.8597)
+    poke_f64(cities, 56, 39.9334)
+    i = 0
+    while i < 4 {
+        if pngetpoint(pn, peek_f64(cities, i * 16), peek_f64(cities, i * 16 + 8), out) == 1 {
+            bvpaint(g1, peek_i32(out, 0), peek_i32(out, 4), 2)
+        }
+        i = i + 1
+    }
+    bvcomposite(g0, buf, x, y)
+    bvcomposite(g1, buf, x, y)
+    free(g0)
+    free(g1)
+    free(pn)
+    free(out)
+    free(cities)
+}

@@ -1,0 +1,463 @@
+// ---- cassowary simplex (kasuari 0.4.13 subset) ----
+// symbols: sym = id*8 + kind; kinds 0 invalid 1 external 2 slack 3 error 4 dummy
+// rows: fixed-cap blocks: [0..8]constant f64, [8..12]ncells i32, keys at 16 (cap*i32),
+// vals at 16+cap*4 (cap*f64). cap 96.
+
+func rcap() { return 96 }
+func rsize() { return 16 + 96 * 4 + 96 * 8 }
+
+func rownew(constant) {
+    r := alloc(rsize())
+    poke_f64(r, 0, constant)
+    poke_i32(r, 8, 0)
+    return r
+}
+
+func rowclone(r) {
+    n := alloc(rsize())
+    i := 0
+    while i < rsize() / 8 {
+        poke_i64(n, i * 8, peek_i64(r, i * 8))
+        i = i + 1
+    }
+    return n
+}
+
+func nearzero(v) {
+    if v < 0.0 {
+        if 0.0 - v < 1.0e-8 { return 1 }
+        return 0
+    }
+    if v < 1.0e-8 { return 1 }
+    return 0
+}
+
+func rcellidx(r, sym) {
+    n := peek_i32(r, 8)
+    i := 0
+    while i < n {
+        if peek_i32(r, 16 + i * 4) == sym { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func rcoeff(r, sym) {
+    i := rcellidx(r, sym)
+    if i < 0 { return 0.0 }
+    return peek_f64(r, 16 + 96 * 4 + i * 8)
+}
+
+// insert or accumulate coefficient; drop near-zero entries
+func rinsert(r, sym, coeff) {
+    i := rcellidx(r, sym)
+    if i < 0 {
+        if nearzero(coeff) == 1 { return }
+        n := peek_i32(r, 8)
+        poke_i32(r, 16 + n * 4, sym)
+        poke_f64(r, 16 + 96 * 4 + n * 8, coeff)
+        poke_i32(r, 8, n + 1)
+        return
+    }
+    v := peek_f64(r, 16 + 96 * 4 + i * 8) + coeff
+    if nearzero(v) == 1 {
+        // remove by swapping last into slot i
+        n := peek_i32(r, 8) - 1
+        poke_i32(r, 16 + i * 4, peek_i32(r, 16 + n * 4))
+        poke_f64(r, 16 + 96 * 4 + i * 8, peek_f64(r, 16 + 96 * 4 + n * 8))
+        poke_i32(r, 8, n)
+        return
+    }
+    poke_f64(r, 16 + 96 * 4 + i * 8, v)
+}
+
+func rinsertrow(r, other, coeff) {
+    cdiff := peek_f64(other, 0) * coeff
+    poke_f64(r, 0, peek_f64(r, 0) + cdiff)
+    n := peek_i32(other, 8)
+    i := 0
+    while i < n {
+        rinsert(r, peek_i32(other, 16 + i * 4), peek_f64(other, 16 + 96 * 4 + i * 8) * coeff)
+        i = i + 1
+    }
+    if cdiff != 0.0 { return 1 }
+    return 0
+}
+
+func rremove(r, sym) {
+    i := rcellidx(r, sym)
+    if i < 0 { return }
+    n := peek_i32(r, 8) - 1
+    poke_i32(r, 16 + i * 4, peek_i32(r, 16 + n * 4))
+    poke_f64(r, 16 + 96 * 4 + i * 8, peek_f64(r, 16 + 96 * 4 + n * 8))
+    poke_i32(r, 8, n)
+}
+
+func rreversesign(r) {
+    poke_f64(r, 0, 0.0 - peek_f64(r, 0))
+    n := peek_i32(r, 8)
+    i := 0
+    while i < n {
+        off := 16 + 96 * 4 + i * 8
+        poke_f64(r, off, 0.0 - peek_f64(r, off))
+        i = i + 1
+    }
+}
+
+// solve row for symbol: divide through so sym becomes basic
+func rsolvefor(r, sym) {
+    i := rcellidx(r, sym)
+    coeff := 0.0 - 1.0 / peek_f64(r, 16 + 96 * 4 + i * 8)
+    // remove sym entry
+    n := peek_i32(r, 8) - 1
+    poke_i32(r, 16 + i * 4, peek_i32(r, 16 + n * 4))
+    poke_f64(r, 16 + 96 * 4 + i * 8, peek_f64(r, 16 + 96 * 4 + n * 8))
+    poke_i32(r, 8, n)
+    poke_f64(r, 0, peek_f64(r, 0) * coeff)
+    n = peek_i32(r, 8)
+    i = 0
+    while i < n {
+        off := 16 + 96 * 4 + i * 8
+        poke_f64(r, off, peek_f64(r, off) * coeff)
+        i = i + 1
+    }
+}
+
+func rsolveforsymbols(r, lhs, rhs) {
+    rinsert(r, lhs, 0.0 - 1.0)
+    rsolvefor(r, rhs)
+}
+
+// substitute symbol with row expr; returns 1 if constant changed
+func rsubstitute(r, sym, expr) {
+    i := rcellidx(r, sym)
+    if i < 0 { return 0 }
+    coeff := peek_f64(r, 16 + 96 * 4 + i * 8)
+    rremove(r, sym)
+    return rinsertrow(r, expr, coeff)
+}
+
+func symkind(sym) { return sym % 8 }
+
+// ---- solver ----
+// state mem block:
+// [0] id_tick i64
+// [8] rows base ptr (array of slots, each 16 bytes: sym i64, rowptr i64), [16] nrows i64, [24] caprows
+// [32] objective row ptr
+// [40] artificial row ptr (0=none)
+// [48] varsym base: per external variable index -> symbol (lazy); [56] nvars
+// [64] next external id allocation happens through id_tick too
+
+func solvernew() {
+    s := alloc(128)
+    poke_i64(s, 0, 1)
+    poke_i64(s, 8, alloc(16 * 128))
+    poke_i64(s, 16, 0)
+    poke_i64(s, 32, rownew(0.0))
+    poke_i64(s, 40, 0)
+    poke_i64(s, 48, alloc(8 * 256))
+    poke_i64(s, 56, 0)
+    return s
+}
+
+func rowsym(s, i) {
+    return peek_i64(peek_i64(s, 8), i * 16)
+}
+
+func rowptr(s, i) {
+    return peek_i64(peek_i64(s, 8), i * 16 + 8)
+}
+
+func rowfind(s, sym) {
+    n := peek_i64(s, 16)
+    i := 0
+    while i < n {
+        if rowsym(s, i) == sym { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func rowinsert(s, sym, r) {
+    base := peek_i64(s, 8)
+    n := peek_i64(s, 16)
+    poke_i64(base, n * 16, sym)
+    poke_i64(base, n * 16 + 8, r)
+    poke_i64(s, 16, n + 1)
+}
+
+func rowremoveat(s, idx) {
+    base := peek_i64(s, 8)
+    n := peek_i64(s, 16) - 1
+    poke_i64(base, idx * 16, peek_i64(base, n * 16))
+    poke_i64(base, idx * 16 + 8, peek_i64(base, n * 16 + 8))
+    poke_i64(s, 16, n)
+}
+
+// get or assign external symbol for variable index v
+func varsym(s, v) {
+    base := peek_i64(s, 48)
+    cur := peek_i64(base, v * 8)
+    if cur != 0 { return cur }
+    tick := peek_i64(s, 0)
+    sym := tick * 8 + 1
+    poke_i64(s, 0, tick + 1)
+    poke_i64(base, v * 8, sym)
+    return sym
+}
+
+// substitute symbol by expr in all rows + objective + artificial
+func ssubstitute(s, sym, expr) {
+    n := peek_i64(s, 16)
+    i := 0
+    while i < n {
+        rsubstitute(rowptr(s, i), sym, expr)
+        i = i + 1
+    }
+    rsubstitute(peek_i64(s, 32), sym, expr)
+    art := peek_i64(s, 40)
+    if art != 0 {
+        rsubstitute(art, sym, expr)
+    }
+}
+
+// find entering symbol: first objective cell with negative coeff, not dummy.
+// scan in insertion order (hash-order approximation, validated empirically).
+func sentering(objrow) {
+    n := peek_i32(objrow, 8)
+    i := 0
+    while i < n {
+        sym := peek_i32(objrow, 16 + i * 4)
+        if symkind(sym) != 4 {
+            if peek_f64(objrow, 16 + 96 * 4 + i * 8) < 0.0 {
+                return sym
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// find leaving row for entering: min ratio among non-external rows with coeff < 0
+func sleaving(s, entering) {
+    n := peek_i64(s, 16)
+    ratio := 1.0e30
+    found := -1
+    i := 0
+    while i < n {
+        sym := rowsym(s, i)
+        if symkind(sym) != 1 {
+            r := rowptr(s, i)
+            temp := rcoeff(r, entering)
+            if temp < 0.0 {
+                tr := 0.0 - peek_f64(r, 0) / temp
+                if tr < ratio {
+                    ratio = tr
+                    found = i
+                }
+            }
+        }
+        i = i + 1
+    }
+    return found
+}
+
+func soptimize(s, useart) {
+    look := 1
+    while look == 1 {
+        obj := peek_i64(s, 32)
+        if useart == 1 { obj = peek_i64(s, 40) }
+        entering := sentering(obj)
+        if entering == 0 {
+            look = 0
+        } else {
+            li := sleaving(s, entering)
+            if li < 0 {
+                // unbounded: should not happen for layouts
+                look = 0
+            } else {
+                r := rowptr(s, li)
+                ls := rowsym(s, li)
+                rowremoveat(s, li)
+                rsolveforsymbols(r, ls, entering)
+                ssubstitute(s, entering, r)
+                rowinsert(s, entering, r)
+            }
+        }
+    }
+}
+
+// choose subject for new row
+func schoosesubject(r, marker, other) {
+    n := peek_i32(r, 8)
+    i := 0
+    while i < n {
+        sym := peek_i32(r, 16 + i * 4)
+        if symkind(sym) == 1 { return sym }
+        i = i + 1
+    }
+    mk := symkind(marker)
+    if (mk == 2 || mk == 3) && rcoeff(r, marker) < 0.0 {
+        return marker
+    }
+    ok := symkind(other)
+    if (ok == 2 || ok == 3) && rcoeff(r, other) < 0.0 {
+        return other
+    }
+    return 0
+}
+
+func salldummies(r) {
+    n := peek_i32(r, 8)
+    i := 0
+    while i < n {
+        sym := peek_i32(r, 16 + i * 4)
+        if symkind(sym) != 4 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+func anypivotable(r) {
+    n := peek_i32(r, 8)
+    i := 0
+    while i < n {
+        sym := peek_i32(r, 16 + i * 4)
+        k := symkind(sym)
+        if k == 2 || k == 3 { return sym }
+        i = i + 1
+    }
+    return 0
+}
+
+func addartificial(s, r) {
+    tick := peek_i64(s, 0)
+    art := tick * 8 + 2
+    poke_i64(s, 0, tick + 1)
+    rowinsert(s, art, rowclone(r))
+    poke_i64(s, 40, rowclone(r))
+    soptimize(s, 1)
+    artrow := peek_i64(s, 40)
+    success := nearzero(peek_f64(artrow, 0))
+    poke_i64(s, 40, 0)
+    ai := rowfind(s, art)
+    if ai >= 0 {
+        r2 := rowptr(s, ai)
+        rowremoveat(s, ai)
+        if peek_i32(r2, 8) == 0 {
+            return success
+        }
+        entering := anypivotable(r2)
+        if entering == 0 {
+            return 0
+        }
+        rsolveforsymbols(r2, art, entering)
+        ssubstitute(s, entering, r2)
+        rowinsert(s, entering, r2)
+    }
+    // remove art from all rows and objective
+    n := peek_i64(s, 16)
+    i := 0
+    while i < n {
+        rremove(rowptr(s, i), art)
+        i = i + 1
+    }
+    rremove(peek_i64(s, 32), art)
+    return success
+}
+
+// add a constraint. expr terms: flat mem arrays vars[] (int var indexes) coeffs[] f64, nterms;
+// constant; op 1=LE 2=GE 3=EQ; strength f64. faithful to create_row + add_constraint.
+func saddconstraint(s, vars, coeffs, nterms, constant, op, strength) {
+    r := rownew(constant)
+    ti := 0
+    while ti < nterms {
+        cf := peek_f64(coeffs, ti * 8)
+        if nearzero(cf) == 0 {
+            v := peek_i64(vars, ti * 8)
+            sym := varsym(s, v)
+            ri := rowfind(s, sym)
+            if ri >= 0 {
+                rinsertrow(r, rowptr(s, ri), cf)
+            } else {
+                rinsert(r, sym, cf)
+            }
+        }
+        ti = ti + 1
+    }
+    marker := 0
+    other := 0
+    REQUIRED := 1001001000.0
+    obj := peek_i64(s, 32)
+    if op == 1 || op == 2 {
+        coeff := 1.0
+        if op == 2 { coeff = 0.0 - 1.0 }
+        // note: ratatui uses LE mostly; coeff for LE is +1, GE -1
+        if op == 1 { coeff = 1.0 }
+        tick := peek_i64(s, 0)
+        slack := tick * 8 + 2
+        poke_i64(s, 0, tick + 1)
+        rinsert(r, slack, coeff)
+        if strength < REQUIRED {
+            tick = peek_i64(s, 0)
+            errv := tick * 8 + 3
+            poke_i64(s, 0, tick + 1)
+            rinsert(r, errv, 0.0 - coeff)
+            rinsert(obj, errv, strength)
+            marker = slack
+            other = errv
+        } else {
+            marker = slack
+            other = 0
+        }
+    } else {
+        if strength < REQUIRED {
+            tick := peek_i64(s, 0)
+            errplus := tick * 8 + 3
+            poke_i64(s, 0, tick + 1)
+            tick = peek_i64(s, 0)
+            errminus := tick * 8 + 3
+            poke_i64(s, 0, tick + 1)
+            rinsert(r, errplus, 0.0 - 1.0)
+            rinsert(r, errminus, 1.0)
+            rinsert(obj, errplus, strength)
+            rinsert(obj, errminus, strength)
+            marker = errplus
+            other = errminus
+        } else {
+            tick := peek_i64(s, 0)
+            dummy := tick * 8 + 4
+            poke_i64(s, 0, tick + 1)
+            rinsert(r, dummy, 1.0)
+            marker = dummy
+            other = 0
+        }
+    }
+    if peek_f64(r, 0) < 0.0 {
+        rreversesign(r)
+    }
+    subject := schoosesubject(r, marker, other)
+    if symkind(subject) == 0 && salldummies(r) == 1 {
+        if nearzero(peek_f64(r, 0)) == 1 {
+            subject = marker
+        }
+    }
+    if symkind(subject) == 0 {
+        addartificial(s, r)
+    } else {
+        rsolvefor(r, subject)
+        ssubstitute(s, subject, r)
+        rowinsert(s, subject, r)
+    }
+    soptimize(s, 0)
+}
+
+// read variable value: external symbol basic -> row constant else 0
+func svalue(s, v) {
+    base := peek_i64(s, 48)
+    sym := peek_i64(base, v * 8)
+    if sym == 0 { return 0.0 }
+    ri := rowfind(s, sym)
+    if ri < 0 { return 0.0 }
+    return peek_f64(rowptr(s, ri), 0)
+}
