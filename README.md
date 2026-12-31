@@ -30,9 +30,15 @@ the ratio column is blood/mfl, so above 1.0 means Machin wins.
 **Machin wins 15 of 16 shapes, by 1.37× to 10.5×. It loses one: paragraph at
 80×24 (0.75×), the smallest shape of the most text-pipeline-heavy scene.**
 Ratatui itself beats Blood on 13 of 16 shapes in this race — Blood's port is
-slower than the Rust original on most rows, so the honest bar was Rust, and
-Machin is faster than Rust everywhere (1.4×–10×, see `bench/race-results.json`
-for the rust column and all raw trials).
+slower than the Rust original on most rows, so the honest bar was Rust.
+Against Rust, Machin is faster on 14 of 16 shapes (1.95×–6.9×), ties paragraph
+at 120×40 (1.02×), and is ~1.8× **slower** on paragraph at 80×24 (62.7µs vs
+34.8µs — the same scene-shape it loses to Blood). See
+`bench/race-results.json` for the rust column and all raw trials.
+
+All timing is **in-memory rendering with no terminal I/O**: every engine draws
+into ratatui's `TestBackend`-equivalent cell buffers — no escape codes are
+written, no terminal is touched.
 
 ## Correctness contract
 
@@ -79,10 +85,11 @@ The full rendering pipeline, written in Machin:
 - No reflection, no UTF-8 revalidation, no per-cell string objects: cells are
   fixed 24-byte slots in flat arrays.
 
-The one loss is honest: at 80×24 the paragraph scene is dominated by the
+The losses are honest: at 80×24 the paragraph scene is dominated by the
 multi-pass text pipeline (wrap → grapheme styling → span rendering), which is
 the least optimized part of this port and where Rust's iterator-inlined
-implementation is strong.
+implementation is strong — there Machin loses to both Blood (0.75×) and Rust
+(0.55×).
 
 ## Reproduce
 

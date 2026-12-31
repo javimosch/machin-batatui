@@ -43,9 +43,12 @@ benchmark, protocol fixed before the first measurement. Ratio = blood/mfl.</p>
 <tr><td>canvas</td><td>181.3</td><td>58.7</td><td class="win">3.1×</td><td>254.2</td><td>67.2</td><td class="win">3.8×</td></tr>
 <tr><td>sparkline</td><td>40.7</td><td>8.6</td><td class="win">4.7×</td><td>99.3</td><td>18.1</td><td class="win">5.5×</td></tr>
 </table>
-<p>Ratatui (Rust) itself beats Blood on 13 of 16 shapes in this race — Machin is faster than
-the Rust original everywhere, 1.4× to 10×. Full raw data:
+<p>Ratatui (Rust) itself beats Blood on 13 of 16 shapes in this race. Against Rust, Machin is
+faster on 14 of 16 shapes (1.95×–6.9×), ties paragraph at 120×40 (1.02×), and is ~1.8× <strong>slower</strong>
+on paragraph at 80×24 (62.7µs vs 34.8µs). Full raw data:
 <a href="https://github.com/javimosch/machin-batatui/blob/master/bench/race-results.json">race-results.json</a>.</p>
+<p>All timing is <strong>in-memory rendering with no terminal I/O</strong>: every engine draws into
+TestBackend-equivalent cell buffers — no escape codes are written, no terminal is touched.</p>
 
 <h2>Correctness</h2>
 <ul>
@@ -61,8 +64,8 @@ the Rust original everywhere, 1.4× to 10×. Full raw data:
 <li>per-frame arena allocation, memoized layout solver</li>
 <li>the full text pipeline: grapheme widths, WordWrapper reflow, braille canvas with cohen-sutherland clipping, the 5125-point world map</li>
 </ul>
-<p>The one loss is honest: at 80×24 the paragraph scene is dominated by the multi-pass text pipeline,
-the least optimized part of this port.</p>
+<p>The losses are honest: at 80×24 the paragraph scene is dominated by the multi-pass text pipeline,
+the least optimized part of this port — there Machin loses to both Blood (0.75×) and Rust (0.55×).</p>
 <p><a href="https://github.com/javimosch/machin-batatui">github.com/javimosch/machin-batatui</a> — MIT, with ratatui's license notice retained.</p>
 </body>
 </html>
